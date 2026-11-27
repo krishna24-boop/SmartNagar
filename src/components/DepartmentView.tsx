@@ -56,6 +56,7 @@ export const DepartmentView: React.FC<DepartmentViewProps> = ({
   const [updating, setUpdating] = useState(false);
   const [resolutionPhotoError, setResolutionPhotoError] = useState('');
   const resolutionPhotoInputRef = useRef<HTMLInputElement>(null);
+  const resolutionCameraInputRef = useRef<HTMLInputElement>(null);
 
   // Filter complaints
   const filtered = complaints.filter((c) => {
@@ -483,13 +484,30 @@ export const DepartmentView: React.FC<DepartmentViewProps> = ({
                       onChange={handleResolutionPhotoUpload}
                       className="sr-only"
                     />
-                    <button
-                      type="button"
-                      onClick={() => resolutionPhotoInputRef.current?.click()}
-                      className="px-3 py-2 bg-white border border-emerald-300 rounded-lg font-bold text-emerald-900 hover:bg-emerald-100"
-                    >
-                      {resolutionPhotoUrl.startsWith('data:image/') ? 'दूसरी फोटो चुनें' : 'समाधान फोटो चुनें'}
-                    </button>
+                    <input
+                      ref={resolutionCameraInputRef}
+                      type="file"
+                      accept="image/*"
+                      capture="environment"
+                      onChange={handleResolutionPhotoUpload}
+                      className="sr-only"
+                    />
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => resolutionPhotoInputRef.current?.click()}
+                        className="px-3 py-2 bg-white border border-emerald-300 rounded-lg font-bold text-emerald-900 hover:bg-emerald-100"
+                      >
+                        {resolutionPhotoUrl.startsWith('data:image/') ? 'दूसरी फोटो चुनें' : 'गैलरी से चुनें'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => resolutionCameraInputRef.current?.click()}
+                        className="px-3 py-2 bg-white border border-emerald-300 rounded-lg font-bold text-emerald-900 hover:bg-emerald-100"
+                      >
+                        <span className="inline-flex items-center gap-1.5"><Camera className="w-4 h-4" /> कैमरा खोलें</span>
+                      </button>
+                    </div>
                     {resolutionPhotoUrl && (
                       <img
                         src={resolutionPhotoUrl}

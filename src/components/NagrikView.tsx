@@ -69,6 +69,7 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
   const [submitSuccess, setSubmitSuccess] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const cameraInputRef = useRef<HTMLInputElement>(null);
 
   // Sample photos for 1-click easy testing in browser/iframe
   const sampleCivicPhotos = [
@@ -388,6 +389,32 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
                   accept="image/jpeg,image/png,image/webp"
                   className="hidden"
                 />
+              </div>
+              <input
+                type="file"
+                ref={cameraInputRef}
+                onChange={handleFileUpload}
+                accept="image/jpeg,image/png,image/webp"
+                capture="environment"
+                className="hidden"
+              />
+              <div className="mt-3 grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="px-3 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-2"
+                >
+                  <Upload className="w-4 h-4" />
+                  गैलरी से चुनें
+                </button>
+                <button
+                  type="button"
+                  onClick={() => cameraInputRef.current?.click()}
+                  className="px-3 py-2.5 bg-white border border-blue-200 hover:bg-blue-50 text-blue-700 rounded-xl text-xs font-bold flex items-center justify-center gap-2"
+                >
+                  <Camera className="w-4 h-4" />
+                  कैमरा खोलें
+                </button>
               </div>
 
               {/* Browser Photo Quality Warning (if blurry) */}
