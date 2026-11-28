@@ -67,7 +67,7 @@ python -m pip install -r ml/requirements.txt
 python ml/train_classifier.py
 ```
 
-For image classification, the API calls `ml/predict.py` as a local Python process. The trained MobileNetV2 weights and four-class label order are included under `ml/models/`; the training photos are not. It uses TensorFlow and OpenCV locally; no cloud inference is used. The model is experimental and may not generalize to real citizen photos. Follow [ml/README.md](./ml/README.md) for model details and retraining instructions:
+For image classification, the API starts `ml/predict.py` as a persistent local Python worker and keeps the model loaded for subsequent uploads. The trained MobileNetV2 weights and four-class label order are included under `ml/models/`; the training photos are not. It uses TensorFlow and OpenCV locally; no cloud inference is used. The model is experimental and may not generalize to real citizen photos. Follow [ml/README.md](./ml/README.md) for model details and retraining instructions:
 
 ```powershell
 python -m pip install -r ml/image-requirements.txt

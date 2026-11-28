@@ -1,5 +1,5 @@
 import express, { Request, Response, NextFunction } from 'express';
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createServer as createViteServer } from 'vite';
 import dotenv from 'dotenv';
 import path from 'path';
@@ -52,6 +52,10 @@ const serverDirectory = path.dirname(fileURLToPath(import.meta.url));
 const MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
 const MAX_CLASSIFIER_OUTPUT_BYTES = 64 * 1024;
 const IMAGE_CLASSIFIER_TIMEOUT_MS = 85_000;
+let imageClassifierWorker: ChildProcessWithoutNullStreams | null = null;
+let imageClassifierStdout = '';
+let imageClassifierPending: ((output: string) => void) | null = null;
+let imageClassifierQueue: Promise<void> = Promise.resolve();
 
 const imageCategoryToComplaintCategory: Record<CivicImageCategory, ComplaintCategory> = {
   pothole: 'road_pothole',
@@ -135,87 +139,148 @@ function parseImagePrediction(output: string): LocalImagePrediction {
   };
 }
 
-function runLocalImagePrediction(imageBase64: string): Promise<LocalImagePrediction> {
+function startLocalImageClassifierWorker(): ChildProcessWithoutNullStreams | null {
+  if (imageClassifierWorker && !imageClassifierWorker.killed) return imageClassifierWorker;
+
   const pythonExecutable =
     process.env.PYTHON_EXECUTABLE || (process.platform === 'win32' ? 'python' : 'python3');
   const predictorPath = path.resolve(serverDirectory, 'ml', 'predict.py');
+  let child: ChildProcessWithoutNullStreams;
+  try {
+    child = spawn(pythonExecutable, [predictorPath, '--serve'], {
+      cwd: serverDirectory,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+  } catch (error) {
+    console.warn('Could not start the local image classifier:', error);
+    return null;
+  }
+
+  imageClassifierWorker = child;
+  imageClassifierStdout = '';
+
+  child.stdout.on('data', (chunk: Buffer) => {
+    if (imageClassifierWorker !== child) return;
+    imageClassifierStdout += chunk.toString('utf8');
+    if (Buffer.byteLength(imageClassifierStdout) > MAX_CLASSIFIER_OUTPUT_BYTES) {
+      const pending = imageClassifierPending;
+      imageClassifierPending = null;
+      imageClassifierWorker = null;
+      imageClassifierStdout = '';
+      child.kill();
+      pending?.(JSON.stringify(unavailableImagePrediction('classifier_output_too_large')));
+      return;
+    }
+
+    let newlineIndex = imageClassifierStdout.indexOf('\n');
+    while (newlineIndex !== -1) {
+      const line = imageClassifierStdout.slice(0, newlineIndex).trim();
+      imageClassifierStdout = imageClassifierStdout.slice(newlineIndex + 1);
+      newlineIndex = imageClassifierStdout.indexOf('\n');
+      if (!line) continue;
+
+      try {
+        const message = JSON.parse(line) as Record<string, unknown>;
+        if (message.workerReady === true) {
+          console.info(
+            message.modelAvailable === true
+              ? 'Local image classifier model is ready.'
+              : `Local image classifier model is unavailable: ${String(message.reasonCode || 'unknown')}`
+          );
+          continue;
+        }
+      } catch {
+        if (!imageClassifierPending) {
+          console.error('Unexpected output from local image classifier:', line);
+          continue;
+        }
+      }
+
+      const pending = imageClassifierPending;
+      imageClassifierPending = null;
+      if (pending) pending(line);
+      else console.warn('Local image classifier returned an unexpected response.');
+    }
+  });
+  child.stderr.on('data', (chunk: Buffer) => {
+    const message = chunk.toString('utf8').trim();
+    if (message) console.error('Local image classifier:', message);
+  });
+  child.on('error', (error) => {
+    console.warn('Could not start the local image classifier:', error.message);
+    if (imageClassifierWorker === child) {
+      imageClassifierWorker = null;
+      imageClassifierStdout = '';
+      const pending = imageClassifierPending;
+      imageClassifierPending = null;
+      pending?.(JSON.stringify(unavailableImagePrediction('python_unavailable')));
+    }
+  });
+  child.on('close', (code) => {
+    if (imageClassifierWorker !== child) return;
+    imageClassifierWorker = null;
+    imageClassifierStdout = '';
+    if (code !== 0) {
+      console.error('Local image classifier process failed:', `exit code ${code}`);
+    }
+    const pending = imageClassifierPending;
+    imageClassifierPending = null;
+    pending?.(JSON.stringify(unavailableImagePrediction('classifier_process_failed')));
+  });
+  child.stdin.on('error', (error) => {
+    if (imageClassifierWorker !== child) return;
+    console.warn('Could not send the image to the local classifier:', error.message);
+    const pending = imageClassifierPending;
+    imageClassifierPending = null;
+    pending?.(JSON.stringify(unavailableImagePrediction('classifier_input_failed')));
+  });
+
+  return child;
+}
+
+function sendImageToClassifier(imageBase64: string): Promise<LocalImagePrediction> {
+  const child = startLocalImageClassifierWorker();
+  if (!child) return Promise.resolve(unavailableImagePrediction('python_unavailable'));
 
   return new Promise((resolve) => {
-    let child: ReturnType<typeof spawn>;
-    try {
-      child = spawn(pythonExecutable, [predictorPath], {
-        cwd: serverDirectory,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-      });
-    } catch (error) {
-      console.warn('Could not start the local image classifier:', error);
-      resolve(unavailableImagePrediction('python_unavailable'));
-      return;
-    }
-    if (!child.stdin || !child.stdout || !child.stderr) {
-      child.kill();
-      resolve(unavailableImagePrediction('classifier_streams_unavailable'));
-      return;
-    }
-
-    const childStdin = child.stdin;
-    const childStdout = child.stdout;
-    const childStderr = child.stderr;
-
-    let stdout = '';
-    let stderr = '';
     let settled = false;
-    let timeout: NodeJS.Timeout | undefined;
-    const finish = (prediction: LocalImagePrediction) => {
+    let timeout: NodeJS.Timeout;
+    const finish = (output: string) => {
       if (settled) return;
       settled = true;
-      if (timeout) clearTimeout(timeout);
-      resolve(prediction);
-    };
-
-    childStdout.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf8');
-      if (Buffer.byteLength(stdout) > MAX_CLASSIFIER_OUTPUT_BYTES) {
-        child.kill();
-        finish(unavailableImagePrediction('classifier_output_too_large'));
-      }
-    });
-    childStderr.on('data', (chunk: Buffer) => {
-      if (Buffer.byteLength(stderr) < MAX_CLASSIFIER_OUTPUT_BYTES) {
-        stderr += chunk.toString('utf8');
-      }
-    });
-    child.on('error', (error) => {
-      console.warn('Could not start the local image classifier:', error.message);
-      finish(unavailableImagePrediction('python_unavailable'));
-    });
-    child.on('close', (code) => {
-      if (settled) return;
-      if (code !== 0) {
-        console.error('Local image classifier process failed:', stderr || `exit code ${code}`);
-        finish(unavailableImagePrediction('classifier_process_failed'));
-        return;
-      }
+      clearTimeout(timeout);
+      if (imageClassifierPending === finish) imageClassifierPending = null;
       try {
-        finish(parseImagePrediction(stdout));
+        resolve(parseImagePrediction(output));
       } catch (error) {
         console.error('Invalid local image classifier response:', error);
-        finish(unavailableImagePrediction('classifier_response_invalid'));
+        resolve(unavailableImagePrediction('classifier_response_invalid'));
       }
-    });
-    childStdin.on('error', (error) => {
-      child.kill();
-      console.warn('Could not send the image to the local classifier:', error.message);
-      finish(unavailableImagePrediction('classifier_input_failed'));
-    });
+    };
 
+    imageClassifierPending = finish;
     timeout = setTimeout(() => {
+      finish(JSON.stringify(unavailableImagePrediction('classifier_timeout')));
+      if (imageClassifierWorker === child) {
+        imageClassifierWorker = null;
+        imageClassifierStdout = '';
+      }
       child.kill();
-      finish(unavailableImagePrediction('classifier_timeout'));
     }, IMAGE_CLASSIFIER_TIMEOUT_MS);
-    childStdin.end(JSON.stringify({ imageBase64 }));
+
+    child.stdin.write(`${JSON.stringify({ imageBase64 })}\n`, 'utf8', (error) => {
+      if (!error) return;
+      child.kill();
+      finish(JSON.stringify(unavailableImagePrediction('classifier_input_failed')));
+    });
   });
+}
+
+function runLocalImagePrediction(imageBase64: string): Promise<LocalImagePrediction> {
+  const prediction = imageClassifierQueue.then(() => sendImageToClassifier(imageBase64));
+  imageClassifierQueue = prediction.then(() => undefined, () => undefined);
+  return prediction;
 }
 
 function isDepartmentType(value: unknown): value is DbComplaint['category'] {
@@ -1338,6 +1403,10 @@ async function setupServer() {
     app.get('*', (_req, res) => {
       res.sendFile(path.resolve(serverDirectory, 'dist', 'index.html'));
     });
+  }
+
+  if (process.env.NODE_ENV === 'production') {
+    startLocalImageClassifierWorker();
   }
 
   app.listen(PORT, () => {

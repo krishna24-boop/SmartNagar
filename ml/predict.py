@@ -17,11 +17,14 @@ ROOT = Path(__file__).resolve().parent
 DEFAULT_MODEL = ROOT / "models" / "civic_mobilenetv2.keras"
 DEFAULT_THRESHOLD = 0.65
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
+MAX_REQUEST_BYTES = 6 * 1024 * 1024
 ALLOWED_IMAGE_HEADERS = {
     "data:image/jpeg;base64",
     "data:image/png;base64",
     "data:image/webp;base64",
 }
+_MODEL_CACHE: dict[Path, tuple[Any, Any, Any]] = {}
+_MODEL_FAILURES: dict[Path, str] = {}
 
 
 def result(
@@ -57,9 +60,17 @@ def decode_data_url(value: str) -> bytes:
     return image_bytes
 
 
-def predict_image(image_bytes: bytes, model_path: Path) -> dict[str, Any]:
+def load_prediction_resources(
+    model_path: Path,
+) -> tuple[tuple[Any, Any, Any] | None, str | None]:
+    model_path = model_path.resolve()
+    if model_path in _MODEL_CACHE:
+        return _MODEL_CACHE[model_path], None
+    if model_path in _MODEL_FAILURES:
+        return None, _MODEL_FAILURES[model_path]
     if not model_path.is_file():
-        return result("unavailable", reason_code="model_not_found")
+        _MODEL_FAILURES[model_path] = "model_not_found"
+        return None, "model_not_found"
 
     try:
         import cv2
@@ -67,21 +78,44 @@ def predict_image(image_bytes: bytes, model_path: Path) -> dict[str, Any]:
         import tensorflow as tf
     except (ImportError, OSError) as error:
         print(f"Image-classifier dependency unavailable: {error}", file=sys.stderr)
-        return result("unavailable", reason_code="dependencies_missing")
+        _MODEL_FAILURES[model_path] = "dependencies_missing"
+        return None, "dependencies_missing"
 
     cv2.setNumThreads(1)
     class_names_path = model_path.with_name("class_names.json")
     if not class_names_path.is_file():
-        return result("unavailable", reason_code="class_names_not_found")
+        _MODEL_FAILURES[model_path] = "class_names_not_found"
+        return None, "class_names_not_found"
 
     try:
         class_names = json.loads(class_names_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
         print(f"Could not read classifier labels: {error}", file=sys.stderr)
-        return result("unavailable", reason_code="class_names_invalid")
+        _MODEL_FAILURES[model_path] = "class_names_invalid"
+        return None, "class_names_invalid"
     if class_names != list(CLASS_NAMES):
-        return result("unavailable", reason_code="class_names_mismatch")
+        _MODEL_FAILURES[model_path] = "class_names_mismatch"
+        return None, "class_names_mismatch"
 
+    try:
+        model = tf.keras.models.load_model(model_path, compile=False)
+        model(np.zeros((1, 224, 224, 3), dtype=np.float32), training=False)
+    except Exception as error:
+        print(f"Local image model could not be loaded: {error}", file=sys.stderr)
+        _MODEL_FAILURES[model_path] = "inference_failed"
+        return None, "inference_failed"
+
+    resources = (model, cv2, np)
+    _MODEL_CACHE[model_path] = resources
+    return resources, None
+
+
+def predict_image(image_bytes: bytes, model_path: Path) -> dict[str, Any]:
+    resources, reason_code = load_prediction_resources(model_path)
+    if reason_code or resources is None:
+        return result("unavailable", reason_code=reason_code)
+
+    model, cv2, np = resources
     try:
         encoded = np.frombuffer(image_bytes, dtype=np.uint8)
         bgr_image = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
@@ -92,10 +126,11 @@ def predict_image(image_bytes: bytes, model_path: Path) -> dict[str, Any]:
         return result("invalid_image", reason_code="image_decode_failed", model_available=True)
 
     try:
-        model = tf.keras.models.load_model(model_path, compile=False)
         rgb_image = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2RGB)
         resized = cv2.resize(rgb_image, (224, 224), interpolation=cv2.INTER_AREA)
-        probabilities = model.predict(np.expand_dims(resized.astype(np.float32), axis=0), verbose=0)[0]
+        probabilities = np.asarray(
+            model(np.expand_dims(resized.astype(np.float32), axis=0), training=False)
+        )[0]
     except Exception as error:
         print(f"Local image inference failed: {error}", file=sys.stderr)
         return result("unavailable", reason_code="inference_failed")
@@ -125,31 +160,66 @@ def predict_image(image_bytes: bytes, model_path: Path) -> dict[str, Any]:
     )
 
 
-def read_request() -> tuple[bytes, Path]:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image", type=Path, help="Local image file for command-line testing.")
-    parser.add_argument("--model", type=Path, default=DEFAULT_MODEL)
-    args = parser.parse_args()
-
-    if args.image:
-        image_bytes = args.image.read_bytes()
+def read_request(image_path: Path | None, model_path: Path) -> tuple[bytes, Path]:
+    if image_path:
+        image_bytes = image_path.read_bytes()
         if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
             raise ValueError("The image must be between 1 byte and 4 MB.")
-        return image_bytes, args.model
+        return image_bytes, model_path
 
-    request_bytes = sys.stdin.buffer.read(6 * 1024 * 1024 + 1)
-    if len(request_bytes) > 6 * 1024 * 1024:
+    request_bytes = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
+    if len(request_bytes) > MAX_REQUEST_BYTES:
         raise ValueError("The request exceeds the 6 MB limit.")
     request = json.loads(request_bytes)
     data_url = request.get("imageBase64") if isinstance(request, dict) else None
     if not isinstance(data_url, str):
         raise ValueError("The request must include an imageBase64 data URL.")
-    return decode_data_url(data_url), args.model
+    return decode_data_url(data_url), model_path
+
+
+def serve(model_path: Path) -> None:
+    reason_code = load_prediction_resources(model_path)[1]
+    print(
+        json.dumps(
+            {
+                "workerReady": True,
+                "modelAvailable": reason_code is None,
+                "reasonCode": reason_code,
+            }
+        ),
+        flush=True,
+    )
+
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        try:
+            if len(line.encode("utf-8")) > MAX_REQUEST_BYTES:
+                raise ValueError("The request exceeds the 6 MB limit.")
+            request = json.loads(line)
+            data_url = request.get("imageBase64") if isinstance(request, dict) else None
+            if not isinstance(data_url, str):
+                raise ValueError("The request must include an imageBase64 data URL.")
+            prediction = predict_image(decode_data_url(data_url), model_path)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+            print(f"Invalid image-classifier request: {error}", file=sys.stderr)
+            prediction = result("invalid_image", reason_code="invalid_request")
+        print(json.dumps(prediction), flush=True)
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--image", type=Path, help="Local image file for command-line testing.")
+    parser.add_argument("--model", type=Path, default=DEFAULT_MODEL)
+    parser.add_argument("--serve", action="store_true", help="Serve persistent JSON-lines requests.")
+    args = parser.parse_args()
+
+    if args.serve:
+        serve(args.model)
+        return
+
     try:
-        image_bytes, model_path = read_request()
+        image_bytes, model_path = read_request(args.image, args.model)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
         print(json.dumps(result("invalid_image", reason_code="invalid_request")))
         print(f"Invalid image-classifier request: {error}", file=sys.stderr)
