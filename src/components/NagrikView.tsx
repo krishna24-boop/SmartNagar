@@ -41,7 +41,7 @@ import {
 } from 'lucide-react';
 
 const IMAGE_FETCH_TIMEOUT_MS = 15_000;
-const AI_DIAGNOSIS_TIMEOUT_MS = 45_000;
+const AI_DIAGNOSIS_TIMEOUT_MS = 95_000;
 
 interface SpeechRecognitionResultLike extends ArrayLike<{ transcript: string }> {
   isFinal: boolean;

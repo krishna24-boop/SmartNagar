@@ -51,7 +51,7 @@ const PORT = process.env.PORT || 3000;
 const serverDirectory = path.dirname(fileURLToPath(import.meta.url));
 const MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
 const MAX_CLASSIFIER_OUTPUT_BYTES = 64 * 1024;
-const IMAGE_CLASSIFIER_TIMEOUT_MS = 30_000;
+const IMAGE_CLASSIFIER_TIMEOUT_MS = 85_000;
 
 const imageCategoryToComplaintCategory: Record<CivicImageCategory, ComplaintCategory> = {
   pothole: 'road_pothole',
