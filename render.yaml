@@ -3,7 +3,7 @@ services:
     name: smartnagar
     runtime: node
     plan: free
-    buildCommand: npm install --include=dev && python3 -m pip install --user --break-system-packages --no-cache-dir -r ml/image-requirements.txt && npm run build
+    buildCommand: npm install --include=dev && python3 -m pip install --no-cache-dir -r ml/image-requirements.txt && npm run build
     startCommand: npm start
     healthCheckPath: /
     envVars:
