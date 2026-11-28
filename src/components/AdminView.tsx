@@ -347,12 +347,15 @@ export const AdminView: React.FC<AdminViewProps> = ({
                     <td className="p-3.5">
                       <span className="font-extrabold text-red-600">{c.priority?.totalScore} अंक</span>
                       <span className="block text-[10px] text-slate-500">{c.priority?.level?.toUpperCase()}</span>
+                      <span className="block max-w-[190px] text-[10px] text-slate-500" title={c.priority?.reason}>
+                        {c.priority?.reason}
+                      </span>
                     </td>
                     <td className="p-3.5 text-[11px]">
                       {c.departmentEta ? (
                         <span className="font-bold text-emerald-800">{c.departmentEta}</span>
                       ) : (
-                        <span className="text-slate-400">{c.aiAnalysis?.aiEtaText || 'AI का अंदाज़ा'}</span>
+                        <span className="text-slate-400">{c.aiAnalysis?.aiEtaText || 'स्थानीय नियमों का अनुमान'}</span>
                       )}
                     </td>
                     <td className="p-3.5">

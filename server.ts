@@ -1,85 +1,254 @@
 import express, { Request, Response, NextFunction } from 'express';
+import { spawn } from 'node:child_process';
 import { createServer as createViteServer } from 'vite';
-import { GoogleGenAI, Type } from '@google/genai';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
-import { connectToMongo, persistComplaints, persistUsers, syncSeedData } from './db';
+import {
+  findComplaintById,
+  findNearbyComplaints,
+  findUserByCredentials,
+  findUserByEmail,
+  findUserById,
+  getComplaintAnalytics,
+  initializeDatabase,
+  listComplaints,
+  listUsers,
+  saveComplaint,
+  saveComplaintUpdate,
+  saveUser,
+} from './db';
+import {
+  classifyComplaint,
+  detectSeverity,
+  departmentTypeForCategory,
+  generateHindiComplaint,
+  priorityLevelForSeverity,
+  type ComplaintCategory,
+  type SeverityLevel,
+} from './src/lib/complaintEngine';
+import {
+  areNearby,
+  calculatePriority,
+  descriptionsAreSimilar,
+  hasPublicSafetyImpact,
+  makeWeatherData,
+} from './src/lib/priorityEngine';
+import type {
+  CivicImageCategory,
+  ImagePredictionStatus,
+  LocalImagePrediction,
+  PriorityLevel,
+  WeatherRisk,
+} from './src/types';
 
 dotenv.config({ path: ['.env.local', '.env'] });
 
 const app = express();
 app.set('trust proxy', 1);
 const PORT = process.env.PORT || 3000;
-let mongoEnabled = false;
 const serverDirectory = path.dirname(fileURLToPath(import.meta.url));
 const MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
-const GEMINI_TIMEOUT_MS = 5_000;
-const GROQ_TIMEOUT_MS = 30_000;
-type AiProvider = 'gemini' | 'groq';
+const MAX_CLASSIFIER_OUTPUT_BYTES = 64 * 1024;
+const IMAGE_CLASSIFIER_TIMEOUT_MS = 30_000;
 
-function getGeminiErrorStatus(error: unknown): number | undefined {
-  if (typeof error !== 'object' || error === null || !('status' in error)) {
-    return undefined;
+const imageCategoryToComplaintCategory: Record<CivicImageCategory, ComplaintCategory> = {
+  pothole: 'road_pothole',
+  garbage: 'garbage_sanitation',
+  drainage: 'drainage_waterlogging',
+  streetlight_electrical: 'electricity_streetlights',
+};
+
+function isCivicImageCategory(value: unknown): value is CivicImageCategory {
+  return value === 'pothole' ||
+    value === 'garbage' ||
+    value === 'drainage' ||
+    value === 'streetlight_electrical';
+}
+
+function isImagePredictionStatus(value: unknown): value is ImagePredictionStatus {
+  return value === 'predicted' ||
+    value === 'low_confidence' ||
+    value === 'unavailable' ||
+    value === 'invalid_image';
+}
+
+function unavailableImagePrediction(reasonCode: string): LocalImagePrediction {
+  return {
+    status: 'unavailable',
+    category: null,
+    candidateCategory: null,
+    departmentType: null,
+    confidence: 0,
+    threshold: 0.65,
+    modelAvailable: false,
+    reasonCode,
+  };
+}
+
+function parseImagePrediction(output: string): LocalImagePrediction {
+  const parsed: unknown = JSON.parse(output);
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('Python classifier returned a non-object response.');
   }
-  return typeof error.status === 'number' ? error.status : undefined;
+
+  const response = parsed as Record<string, unknown>;
+  if (
+    !isImagePredictionStatus(response.status) ||
+    (response.category !== null && !isCivicImageCategory(response.category)) ||
+    (response.candidateCategory !== null && !isCivicImageCategory(response.candidateCategory)) ||
+    typeof response.confidence !== 'number' ||
+    !Number.isFinite(response.confidence) ||
+    response.confidence < 0 ||
+    response.confidence > 1 ||
+    typeof response.threshold !== 'number' ||
+    !Number.isFinite(response.threshold) ||
+    response.threshold < 0 ||
+    response.threshold > 1 ||
+    typeof response.modelAvailable !== 'boolean'
+  ) {
+    throw new Error('Python classifier returned an invalid response shape.');
+  }
+
+  const category = isCivicImageCategory(response.category) ? response.category : null;
+  const candidateCategory = isCivicImageCategory(response.candidateCategory)
+    ? response.candidateCategory
+    : null;
+  if (
+    (response.status === 'predicted' && !category) ||
+    (response.status === 'low_confidence' && !candidateCategory)
+  ) {
+    throw new Error('Python classifier returned a category-less prediction.');
+  }
+  return {
+    status: response.status,
+    category,
+    candidateCategory,
+    departmentType: category
+      ? departmentTypeForCategory(imageCategoryToComplaintCategory[category])
+      : null,
+    confidence: response.confidence,
+    threshold: response.threshold,
+    modelAvailable: response.modelAvailable,
+    reasonCode: typeof response.reasonCode === 'string' ? response.reasonCode : null,
+  };
+}
+
+function runLocalImagePrediction(imageBase64: string): Promise<LocalImagePrediction> {
+  const pythonExecutable =
+    process.env.PYTHON_EXECUTABLE || (process.platform === 'win32' ? 'python' : 'python3');
+  const predictorPath = path.resolve(serverDirectory, 'ml', 'predict.py');
+
+  return new Promise((resolve) => {
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(pythonExecutable, [predictorPath], {
+        cwd: serverDirectory,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    } catch (error) {
+      console.warn('Could not start the local image classifier:', error);
+      resolve(unavailableImagePrediction('python_unavailable'));
+      return;
+    }
+    if (!child.stdin || !child.stdout || !child.stderr) {
+      child.kill();
+      resolve(unavailableImagePrediction('classifier_streams_unavailable'));
+      return;
+    }
+
+    const childStdin = child.stdin;
+    const childStdout = child.stdout;
+    const childStderr = child.stderr;
+
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let timeout: NodeJS.Timeout | undefined;
+    const finish = (prediction: LocalImagePrediction) => {
+      if (settled) return;
+      settled = true;
+      if (timeout) clearTimeout(timeout);
+      resolve(prediction);
+    };
+
+    childStdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+      if (Buffer.byteLength(stdout) > MAX_CLASSIFIER_OUTPUT_BYTES) {
+        child.kill();
+        finish(unavailableImagePrediction('classifier_output_too_large'));
+      }
+    });
+    childStderr.on('data', (chunk: Buffer) => {
+      if (Buffer.byteLength(stderr) < MAX_CLASSIFIER_OUTPUT_BYTES) {
+        stderr += chunk.toString('utf8');
+      }
+    });
+    child.on('error', (error) => {
+      console.warn('Could not start the local image classifier:', error.message);
+      finish(unavailableImagePrediction('python_unavailable'));
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      if (code !== 0) {
+        console.error('Local image classifier process failed:', stderr || `exit code ${code}`);
+        finish(unavailableImagePrediction('classifier_process_failed'));
+        return;
+      }
+      try {
+        finish(parseImagePrediction(stdout));
+      } catch (error) {
+        console.error('Invalid local image classifier response:', error);
+        finish(unavailableImagePrediction('classifier_response_invalid'));
+      }
+    });
+    childStdin.on('error', (error) => {
+      child.kill();
+      console.warn('Could not send the image to the local classifier:', error.message);
+      finish(unavailableImagePrediction('classifier_input_failed'));
+    });
+
+    timeout = setTimeout(() => {
+      child.kill();
+      finish(unavailableImagePrediction('classifier_timeout'));
+    }, IMAGE_CLASSIFIER_TIMEOUT_MS);
+    childStdin.end(JSON.stringify({ imageBase64 }));
+  });
+}
+
+function isDepartmentType(value: unknown): value is DbComplaint['category'] {
+  return value === 'sadak' || value === 'safai' || value === 'bijli' || value === 'jal';
+}
+
+function isSeverityLevel(value: unknown): value is SeverityLevel {
+  return value === 'low' || value === 'medium' || value === 'high' || value === 'critical';
+}
+
+function isWeatherRisk(value: unknown): value is WeatherRisk {
+  return value === 'normal' ||
+    value === 'light_rain' ||
+    value === 'heavy_rain' ||
+    value === 'flood';
+}
+
+function isPriorityLevel(value: unknown): value is PriorityLevel {
+  return value === 'kam' || value === 'madhyam' || value === 'gambhir' || value === 'turant';
+}
+
+function priorityLevelFromAnalysis(value: unknown): PriorityLevel {
+  if (isPriorityLevel(value)) return value;
+  if (value === 'low') return 'kam';
+  if (value === 'medium') return 'madhyam';
+  if (value === 'high') return 'gambhir';
+  if (value === 'critical') return 'turant';
+  return 'madhyam';
 }
 
 app.use(express.json({ limit: '6mb' }));
 
-// Initialize Gemini Client
-const geminiApiKey = process.env.GEMINI_API_KEY || '';
-const groqApiKey = process.env.GROQ_API_KEY || '';
-const ai = new GoogleGenAI({
-  apiKey: geminiApiKey,
-  httpOptions: {
-    retryOptions: { attempts: 1 },
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
-
-async function requestGroqDiagnosis(imageDataUrl: string, prompt: string): Promise<string> {
-  const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${groqApiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      model: 'qwen/qwen3.8-27b',
-      messages: [
-        {
-          role: 'user',
-          content: [
-            { type: 'text', text: prompt },
-            { type: 'image_url', image_url: { url: imageDataUrl } },
-          ],
-        },
-      ],
-      response_format: { type: 'json_object' },
-      temperature: 0.2,
-      max_completion_tokens: 1200,
-    }),
-    signal: AbortSignal.timeout(GROQ_TIMEOUT_MS),
-  });
-
-  const result = (await response.json()) as {
-    choices?: Array<{ message?: { content?: string | null } }>;
-    error?: { message?: string };
-  };
-  if (!response.ok) {
-    throw new Error(`Groq API returned ${response.status}: ${result.error?.message || 'No error details'}`);
-  }
-
-  const text = result.choices?.[0]?.message?.content;
-  if (!text) throw new Error('Groq returned an empty diagnosis');
-  return text;
-}
-
-// Database Models in memory with persistent seed data
+// API boundary types for records stored in SQLite.
 export interface DbUser {
   id: string;
   name: string;
@@ -121,16 +290,15 @@ export interface DbComplaint {
     weatherPoints: number;
     duplicatePoints: number;
     pendingDaysPoints: number;
+    publicSafetyPoints: number;
     totalScore: number;
     level: 'kam' | 'madhyam' | 'gambhir' | 'turant';
     reason: string;
   };
   weather: {
-    temp: number;
-    precipitationNext48h: number;
-    precipitationProbability: number;
-    weatherCondition: string;
-    rainAlert: boolean;
+    risk: WeatherRisk;
+    source: 'manual' | 'simulated';
+    label: string;
   };
   departmentEta?: string;
   departmentAssignedTo?: string;
@@ -156,7 +324,7 @@ function requiredSeedPassword(variableName: string): string {
   return password;
 }
 
-const users: DbUser[] = [
+const seedUsers: DbUser[] = [
   {
     id: 'user-nagrik-1',
     name: 'रमेश कुमार (नागरिक)',
@@ -220,7 +388,7 @@ const users: DbUser[] = [
 ];
 
 // Base Coordinates: Central City Hub (e.g. Lucknow / Hazratganj zone 26.8467, 80.9462)
-const complaints: DbComplaint[] = [
+const seedComplaints: DbComplaint[] = [
   {
     id: 'comp-seed-1',
     trackingId: 'NN-2026-8812',
@@ -243,25 +411,24 @@ const complaints: DbComplaint[] = [
       problemIdentified: 'गहरा सड़क गड्ढा (Severe Asphalt Pothole)',
       detectedSeverity: 'turant',
       detectedCategory: 'sadak',
-      severityReason: 'मुख्य यातायात मार्ग पर गहरा गड्ढा है। आगामी बारिश के पूर्वानुमान से पानी भरने पर दुर्घटना का अति-गंभीर जोखिम है।',
+      severityReason: 'मुख्य यातायात मार्ग पर गहरा गड्ढा है। इस नमूना रिकॉर्ड में भारी वर्षा जोखिम सिम्युलेटेड है।',
       aiEstimatedDays: 2,
-      aiEtaText: 'AI का अंदाज़ा: 2 दिन (AI का अंदाज़ा, पक्का वादा नहीं)',
+      aiEtaText: 'स्थानीय नियमों का अनुमान: 2 दिन (विभागीय पुष्टि आवश्यक)',
     },
     priority: {
       severityPoints: 65,
       weatherPoints: 25,
       duplicatePoints: 10,
       pendingDaysPoints: 15,
+      publicSafetyPoints: 20,
       totalScore: 115,
       level: 'turant',
       reason: 'गंभीर गड्ढा (65) + भारी बारिश चेतावनी (25) + क्लस्टर 2 शिकायतें (10) + 3 दिन लंबित (15)',
     },
     weather: {
-      temp: 29,
-      precipitationNext48h: 28.5,
-      precipitationProbability: 85,
-      weatherCondition: 'भारी बारिश की संभावना',
-      rainAlert: true,
+      risk: 'heavy_rain',
+      source: 'simulated',
+      label: 'भारी वर्षा जोखिम',
     },
     departmentEta: '2 दिन में (कार्य दल रवाना)',
     departmentAssignedTo: 'कनिष्ठ अभियंता वर्मा, टीम-B',
@@ -296,25 +463,24 @@ const complaints: DbComplaint[] = [
       problemIdentified: 'खुला चोक नाला व जलभराव (Blocked Drainage Overflow)',
       detectedSeverity: 'gambhir',
       detectedCategory: 'jal',
-      severityReason: 'आगामी 48 घंटे में बारिश होने पर गंदा पानी घरों में घुसने का अंदेशा।',
+      severityReason: 'सिम्युलेटेड भारी वर्षा जोखिम में गंदा पानी घरों में घुसने की आशंका बढ़ सकती है।',
       aiEstimatedDays: 2,
-      aiEtaText: 'AI का अंदाज़ा: 2 दिन (AI का अंदाज़ा, पक्का वादा नहीं)',
+      aiEtaText: 'स्थानीय नियमों का अनुमान: 2 दिन (विभागीय पुष्टि आवश्यक)',
     },
     priority: {
       severityPoints: 45,
       weatherPoints: 25,
       duplicatePoints: 20,
       pendingDaysPoints: 10,
+      publicSafetyPoints: 0,
       totalScore: 100,
       level: 'turant',
       reason: 'जलभराव जोखिम (45) + बारिश अलर्ट (25) + 3 डुप्लीकेट रिपोर्ट (20) + लंबित (10)',
     },
     weather: {
-      temp: 28,
-      precipitationNext48h: 32.0,
-      precipitationProbability: 90,
-      weatherCondition: 'भारी वर्षा पूर्वानुमान',
-      rainAlert: true,
+      risk: 'heavy_rain',
+      source: 'simulated',
+      label: 'भारी वर्षा जोखिम',
     },
     status: 'darj',
     createdAt: new Date(Date.now() - 2 * 24 * 3600 * 1000).toISOString(),
@@ -348,23 +514,22 @@ const complaints: DbComplaint[] = [
       detectedCategory: 'bijli',
       severityReason: 'जमीन के बेहद करीब नंगा तार होने से घातक विद्युत आघात (Electrocution) का तत्काल खतरा।',
       aiEstimatedDays: 1,
-      aiEtaText: 'AI का अंदाज़ा: 24 घंटे (AI का अंदाज़ा, पक्का वादा नहीं)',
+      aiEtaText: 'स्थानीय नियमों का अनुमान: 24 घंटे (विभागीय पुष्टि आवश्यक)',
     },
     priority: {
       severityPoints: 65,
       weatherPoints: 20,
       duplicatePoints: 0,
       pendingDaysPoints: 5,
+      publicSafetyPoints: 20,
       totalScore: 90,
       level: 'turant',
       reason: 'अति-गंभीर सुरक्षा खतरा (65) + सीलन/बारिश में करंट रिस्क (20) + 1 दिन (5)',
     },
     weather: {
-      temp: 30,
-      precipitationNext48h: 18.0,
-      precipitationProbability: 75,
-      weatherCondition: 'मेघगर्जन एवं बूंदाबांदी',
-      rainAlert: true,
+      risk: 'heavy_rain',
+      source: 'simulated',
+      label: 'भारी वर्षा जोखिम',
     },
     departmentEta: 'आज शाम 6 बजे तक',
     departmentAssignedTo: 'इलेक्ट्रिशियन टीम-4',
@@ -401,23 +566,22 @@ const complaints: DbComplaint[] = [
       detectedCategory: 'safai',
       severityReason: 'सफाई न होने से सार्वजनिक स्वास्थ्य व मक्खियों का प्रकोप। बारिश में कचरा बहकर नालियों में जा सकता है।',
       aiEstimatedDays: 1,
-      aiEtaText: 'AI का अंदाज़ा: 1 दिन (AI का अंदाज़ा, पक्का वादा नहीं)',
+      aiEtaText: 'स्थानीय नियमों का अनुमान: 1 दिन (विभागीय पुष्टि आवश्यक)',
     },
     priority: {
       severityPoints: 25,
       weatherPoints: 15,
       duplicatePoints: 10,
       pendingDaysPoints: 20,
+      publicSafetyPoints: 0,
       totalScore: 70,
       level: 'gambhir',
       reason: 'मध्यम स्वच्छता समस्या (25) + बारिश जोखिम (15) + क्लस्टर (10) + 4 दिन पुराना (20)',
     },
     weather: {
-      temp: 31,
-      precipitationNext48h: 12.0,
-      precipitationProbability: 60,
-      weatherCondition: 'हल्की बारिश',
-      rainAlert: true,
+      risk: 'light_rain',
+      source: 'simulated',
+      label: 'हल्की वर्षा',
     },
     status: 'darj',
     createdAt: new Date(Date.now() - 4 * 24 * 3600 * 1000).toISOString(),
@@ -451,23 +615,22 @@ const complaints: DbComplaint[] = [
       detectedCategory: 'jal',
       severityReason: 'शुद्ध पेयजल की बर्बादी एवं सड़क पर दबाव।',
       aiEstimatedDays: 1,
-      aiEtaText: 'AI का अंदाज़ा: 1 दिन (AI का अंदाज़ा, पक्का वादा नहीं)',
+      aiEtaText: 'स्थानीय नियमों का अनुमान: 1 दिन (विभागीय पुष्टि आवश्यक)',
     },
     priority: {
       severityPoints: 25,
       weatherPoints: 0,
       duplicatePoints: 0,
       pendingDaysPoints: 5,
+      publicSafetyPoints: 0,
       totalScore: 30,
       level: 'kam',
       reason: 'सामान्य लीकेज (25) + सामान्य मौसम (0) + 1 दिन (5)',
     },
     weather: {
-      temp: 29,
-      precipitationNext48h: 2.0,
-      precipitationProbability: 15,
-      weatherCondition: 'धूप / सामान्य',
-      rainAlert: false,
+      risk: 'normal',
+      source: 'simulated',
+      label: 'सामान्य मौसम',
     },
     departmentEta: '1 दिन में पूर्ण किया गया',
     departmentAssignedTo: 'प्लम्बर यूनिट 2',
@@ -484,61 +647,6 @@ const complaints: DbComplaint[] = [
     isSampleData: true,
   },
 ];
-
-// Weather Priority calculation helper
-async function calculateWeatherPriority(category: string, lat: number, lng: number) {
-  let weatherData = {
-    temp: 30,
-    precipitationNext48h: 0,
-    precipitationProbability: 20,
-    weatherCondition: 'सामान्य (Clear/Partly Cloudy)',
-    rainAlert: false,
-  };
-
-  try {
-    // Call real Open-Meteo API
-    const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lng}&daily=precipitation_sum,precipitation_probability_max,temperature_2m_max&timezone=auto`;
-    const res = await fetch(url, { signal: AbortSignal.timeout(3500) });
-    if (res.ok) {
-      const data = await res.json();
-      if (data.daily && data.daily.precipitation_sum) {
-        const rainDay1 = data.daily.precipitation_sum[0] || 0;
-        const rainDay2 = data.daily.precipitation_sum[1] || 0;
-        const totalRain48h = Math.round((rainDay1 + rainDay2) * 10) / 10;
-        const prob = data.daily.precipitation_probability_max?.[0] || 0;
-        const temp = data.daily.temperature_2m_max?.[0] || 30;
-
-        const isHeavyRain = totalRain48h > 5 || prob >= 65;
-        weatherData = {
-          temp: Math.round(temp),
-          precipitationNext48h: totalRain48h,
-          precipitationProbability: prob,
-          weatherCondition: isHeavyRain ? `बारिश चेतावनी (${totalRain48h}mm, ${prob}% सम्भावना)` : `सामान्य धूप/बादल (${temp}°C)`,
-          rainAlert: isHeavyRain,
-        };
-      }
-    }
-  } catch (err) {
-    console.warn('Weather fetch fallback to default:', (err as Error).message);
-  }
-
-  // Weight Calculation:
-  // If next 2 days rain is high and category is drainage/pothole/waterlogging:
-  let weatherPoints = 0;
-  if (weatherData.rainAlert) {
-    if (category === 'jal' || category === 'sadak') {
-      weatherPoints = 25; // High vulnerability in rain
-    } else if (category === 'bijli') {
-      weatherPoints = 20; // Short circuit / electrocution vulnerability
-    } else {
-      weatherPoints = 15; // Garbage overflow in rain
-    }
-  } else if (weatherData.precipitationNext48h > 2) {
-    weatherPoints = 10;
-  }
-
-  return { weatherData, weatherPoints };
-}
 
 // Authentication Middleware Simulator
 const diagnosisSessions = new Map<string, { userId: string; expiresAt: number }>();
@@ -567,7 +675,13 @@ function getDiagnosisUser(req: Request): DbUser | null {
     return null;
   }
 
-  return users.find((user) => user.id === session.userId) || null;
+  return findUserById<DbUser>(session.userId);
+}
+
+function isLocalDevelopmentRequest(req: Request): boolean {
+  const address = req.socket.remoteAddress;
+  return process.env.NODE_ENV !== 'production' &&
+    (address === '::1' || address === '127.0.0.1' || address === '::ffff:127.0.0.1');
 }
 
 function checkDiagnosisRateLimit(userId: string, ipAddress: string): number {
@@ -599,7 +713,7 @@ function getUserFromToken(req: Request): DbUser | null {
   const authHeader = req.headers.authorization;
   if (!authHeader) return null;
   const token = authHeader.replace('Bearer ', '');
-  return users.find((u) => u.id === token) || null;
+  return findUserById<DbUser>(token);
 }
 
 // ----------------- API ROUTES -----------------
@@ -611,24 +725,20 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'नाम, मोबाइल/ईमेल और पासवर्ड आवश्यक हैं।' });
   }
 
-  const existing = users.find((u) => u.emailOrMobile.toLowerCase() === emailOrMobile.toLowerCase());
+  const existing = findUserByEmail<DbUser>(emailOrMobile);
   if (existing) {
     return res.status(400).json({ error: 'यह ईमेल/मोबाइल पहले से पंजीकृत है।' });
   }
 
   const newUser: DbUser = {
-    id: `user-nagrik-${Date.now()}`,
+    id: `user-nagrik-${randomBytes(12).toString('hex')}`,
     name,
     emailOrMobile,
     passwordHash: password, // In production bcrypt hash; for fast demo demo-password storage
     role: 'nagrik',
     createdAt: new Date().toISOString(),
   };
-  users.push(newUser);
-
-  if (mongoEnabled) {
-    await persistUsers(users);
-  }
+  saveUser(newUser);
 
   res.json({
     token: newUser.id,
@@ -649,11 +759,7 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
     return res.status(400).json({ error: 'आईडी और पासवर्ड दर्ज करें।' });
   }
 
-  const user = users.find(
-    (u) =>
-      u.emailOrMobile.toLowerCase() === emailOrMobile.toLowerCase().trim() &&
-      u.passwordHash === password.trim()
-  );
+  const user = findUserByCredentials<DbUser>(emailOrMobile, password);
 
   if (!user) {
     return res.status(401).json({ error: 'अमान्य क्रेडेंशियल! कृपया सही आईडी और पासवर्ड दर्ज करें।' });
@@ -672,6 +778,15 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
   });
 });
 
+app.post('/api/auth/diagnosis-session', (req: Request, res: Response) => {
+  const user = getUserFromToken(req);
+  if (!user) {
+    return res.status(401).json({ error: 'लॉगिन सत्र समाप्त हो गया है। कृपया दोबारा लॉगिन करें।' });
+  }
+
+  res.json({ diagnosisToken: createDiagnosisSession(user) });
+});
+
 // Quick Seed Users info endpoint for effortless reviewer login
 app.get('/api/auth/demo-accounts', (req: Request, res: Response) => {
   const user = getUserFromToken(req);
@@ -680,7 +795,7 @@ app.get('/api/auth/demo-accounts', (req: Request, res: Response) => {
   }
 
   res.json({
-    accounts: users.map((u) => ({
+    accounts: listUsers<DbUser>().map((u) => ({
       id: u.id,
       name: u.name,
       emailOrMobile: u.emailOrMobile,
@@ -698,7 +813,7 @@ app.get('/api/admin/users', (req: Request, res: Response) => {
   }
 
   res.json({
-    users: users.map((u) => ({
+    users: listUsers<DbUser>().map((u) => ({
       id: u.id,
       name: u.name,
       emailOrMobile: u.emailOrMobile,
@@ -717,7 +832,7 @@ app.patch('/api/admin/users/:id', async (req: Request, res: Response) => {
   }
 
   const { id } = req.params;
-  const target = users.find((u) => u.id === id);
+  const target = findUserById<DbUser>(id);
   if (!target) {
     return res.status(404).json({ error: 'उपयोगकर्ता नहीं मिला।' });
   }
@@ -740,9 +855,7 @@ app.patch('/api/admin/users/:id', async (req: Request, res: Response) => {
     target.department = undefined;
   }
 
-  if (mongoEnabled) {
-    await persistUsers(users);
-  }
+  saveUser(target);
 
   res.json({
     message: 'उपयोगकर्ता जानकारी अपडेट हो गई है।',
@@ -761,14 +874,19 @@ app.patch('/api/admin/users/:id', async (req: Request, res: Response) => {
 app.post('/api/ai/diagnose', async (req: Request, res: Response) => {
   try {
     const user = getDiagnosisUser(req);
-    if (!user) {
-      return res.status(401).json({ error: 'AI डायग्नोसिस के लिए लॉगिन आवश्यक है।' });
+    const localDevelopmentRequest = isLocalDevelopmentRequest(req);
+    if (!user && !localDevelopmentRequest) {
+      return res.status(401).json({ error: 'समस्या विश्लेषण के लिए लॉगिन आवश्यक है।' });
     }
 
-    const { imageBase64, userNotes, lat, lng } = req.body || {};
-    if (!geminiApiKey && !groqApiKey) {
-      return res.status(503).json({ error: 'AI configure नहीं है। GEMINI_API_KEY या GROQ_API_KEY सेट करें।' });
-    }
+    const {
+      imageBase64,
+      userNotes,
+      description,
+      category: requestedCategory,
+      severityOverride,
+      weatherRisk: requestedWeatherRisk,
+    } = req.body || {};
     if (typeof imageBase64 !== 'string') {
       return res.status(400).json({ error: 'वैध फोटो प्रदान करें।' });
     }
@@ -784,156 +902,85 @@ app.post('/api/ai/diagnose', async (req: Request, res: Response) => {
       return res.status(413).json({ error: 'फोटो 4 MB से छोटी होनी चाहिए।' });
     }
 
-    const retryAfterSeconds = checkDiagnosisRateLimit(
-      user.id,
-      req.ip || req.socket.remoteAddress || 'unknown'
+    if (!localDevelopmentRequest && user) {
+      const retryAfterSeconds = checkDiagnosisRateLimit(
+        user.id,
+        req.ip || req.socket.remoteAddress || 'unknown'
+      );
+      if (retryAfterSeconds > 0) {
+        res.setHeader('Retry-After', String(retryAfterSeconds));
+        return res.status(429).json({ error: 'विश्लेषण की सीमा पूरी हुई। 15 मिनट बाद पुनः प्रयास करें।' });
+      }
+    }
+    const notes = typeof userNotes === 'string'
+      ? userNotes.slice(0, 1000)
+      : typeof description === 'string'
+        ? description.slice(0, 1000)
+        : '';
+    const textClassification = classifyComplaint(notes);
+    const imagePrediction = await runLocalImagePrediction(imageBase64);
+    const detectedCategory =
+      imagePrediction.status === 'predicted' && imagePrediction.category
+        ? imageCategoryToComplaintCategory[imagePrediction.category]
+        : textClassification.category;
+    const complaint = generateHindiComplaint(detectedCategory);
+    const selectedCategory =
+      departmentTypeForCategory(detectedCategory) ||
+      (isDepartmentType(requestedCategory) ? requestedCategory : 'sadak');
+    const severityAssessment = detectSeverity(
+      notes,
+      detectedCategory,
+      isSeverityLevel(severityOverride) ? severityOverride : undefined
     );
-    if (retryAfterSeconds > 0) {
-      res.setHeader('Retry-After', String(retryAfterSeconds));
-      return res.status(429).json({ error: 'AI डायग्नोसिस की सीमा पूरी हुई। 15 मिनट बाद पुनः प्रयास करें।' });
-    }
-    const mimeType = match[1];
-    const cleanBase64 = match[2];
+    const severity = priorityLevelForSeverity(severityAssessment.level);
+    const aiEstimatedDays = { low: 5, medium: 3, high: 2, critical: 1 }[severityAssessment.level];
+    const safetyRisk = {
+      low: 'सामान्य (Low)',
+      medium: 'मध्यम (Medium)',
+      high: 'उच्च (High)',
+      critical: 'अति उच्च (Critical)',
+    }[severityAssessment.level];
+    const aiResult = {
+      problemTitle: complaint.title,
+      category: selectedCategory,
+      severity,
+      severityReason: severityAssessment.reason,
+      hindiDraft: complaint.hindiDraft,
+      aiEstimatedDays,
+      aiEtaText: `स्थानीय नियमों का अनुमान: ${aiEstimatedDays} दिन (विभागीय पुष्टि आवश्यक)`,
+      safetyRisk,
+      hindiDescription: complaint.hindiDescription,
+      departmentName: complaint.departmentName,
+      suggestedAction: complaint.suggestedAction,
+    };
 
-    const prompt = `You are the Civic Issue Diagnostic Engine for Municipal Corporations in India (Nagar Nigam / PWD).
-Analyze this uploaded citizen civic issue photograph. Identify:
-1. problemTitle: A concise Hindi title for the issue (e.g. "मुख्य मार्ग पर गहरा सड़क गड्ढा" or "खुला सीवर नाला एवं बदबू" or "लटकता बिजली तार" or "कचरे का ढेर").
-2. category: Strictly one of ["sadak", "safai", "bijli", "jal"].
-   - "sadak": Potholes, broken roads, damaged footpaths, speed breakers.
-   - "safai": Garbage heaps, dead animals, overflowing dustbins, litter.
-   - "bijli": Loose live wires, broken streetlights, transformer spark, leaning electric poles.
-   - "jal": Blocked drains, sewer overflows, drinking water pipe leaks, contaminated water.
-3. severity: Strictly one of ["kam", "madhyam", "gambhir", "turant"].
-   - "turant": Immediate life safety hazard, live electric wire, very deep accident-causing pothole, flooded main road.
-   - "gambhir": Significant disruption, major drain overflow, large garbage dump.
-   - "madhyam": Moderate issue, regular pothole, uncollected bin.
-   - "kam": Minor scratch, small trash, cosmetic issue.
-4. severityReason: In Hindi, 1-2 clear sentences explaining why this severity was assigned.
-5. hindiDraft: A formal, respectful Hindi draft petition for Nagar Nigam with subject (विषय), context, and urgent action request.
-6. aiEstimatedDays: Recommended SLA resolution days (integer 1, 2, 3, or 5).
-7. safetyRisk: One of ["अति उच्च (Critical)", "उच्च (High)", "मध्यम (Medium)", "सामान्य (Low)"].
-
-Citizen notes provided: "${userNotes || 'None'}".
-Output strictly valid JSON with these exact keys.`;
-
-    let aiResult;
-    let aiProvider: AiProvider = geminiApiKey ? 'gemini' : 'groq';
-    try {
-      let text: string;
-      if (geminiApiKey) {
-        try {
-          const response = await ai.models.generateContent({
-            model: 'gemini-3.8-flash',
-            contents: {
-              parts: [
-                {
-                  inlineData: {
-                    data: cleanBase64,
-                    mimeType,
-                  },
-                },
-                { text: prompt },
-              ],
-            },
-            config: {
-              responseMimeType: 'application/json',
-              abortSignal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
-            },
-          });
-          text = response.text || '';
-          if (!text) throw new Error('Gemini ने खाली उत्तर दिया।');
-        } catch (geminiErr) {
-          if (!groqApiKey) throw geminiErr;
-          console.warn('Gemini diagnosis failed or timed out; switching this diagnosis to Groq.');
-          aiProvider = 'groq';
-          text = await requestGroqDiagnosis(imageBase64, prompt);
-        }
-      } else {
-        text = await requestGroqDiagnosis(imageBase64, prompt);
-      }
-
-      const parsed: unknown = JSON.parse(text);
-      if (typeof parsed !== 'object' || parsed === null) {
-        throw new Error('AI ने अपेक्षित JSON उत्तर नहीं दिया।');
-      }
-      const result = parsed as Record<string, unknown>;
-      const validCategories = ['sadak', 'safai', 'bijli', 'jal'] as const;
-      const validSeverities = ['kam', 'madhyam', 'gambhir', 'turant'] as const;
-      if (
-        typeof result.problemTitle !== 'string' ||
-        !validCategories.includes(result.category as (typeof validCategories)[number]) ||
-        !validSeverities.includes(result.severity as (typeof validSeverities)[number]) ||
-        typeof result.severityReason !== 'string' ||
-        typeof result.hindiDraft !== 'string'
-      ) {
-        throw new Error('AI के उत्तर में जरूरी diagnosis fields नहीं हैं।');
-      }
-
-      const days = Number(result.aiEstimatedDays);
-      aiResult = {
-        problemTitle: result.problemTitle,
-        category: result.category as 'sadak' | 'safai' | 'bijli' | 'jal',
-        severity: result.severity as 'kam' | 'madhyam' | 'gambhir' | 'turant',
-        severityReason: result.severityReason,
-        hindiDraft: result.hindiDraft,
-        aiEstimatedDays: Number.isInteger(days) && days > 0 ? days : 2,
-        aiEtaText: `AI का अंदाज़ा: ${Number.isInteger(days) && days > 0 ? days : 2} दिन (AI का अंदाज़ा, पक्का वादा नहीं)`,
-        safetyRisk: typeof result.safetyRisk === 'string' ? result.safetyRisk : 'उच्च (High)',
-      };
-    } catch (providerErr) {
-      console.error(`${aiProvider} vision diagnosis failed:`, providerErr);
-      const status = aiProvider === 'gemini' ? getGeminiErrorStatus(providerErr) : undefined;
-      if (aiProvider === 'groq') {
-        return res.status(502).json({ error: 'Gemini/Groq से फोटो का विश्लेषण नहीं हो पाया। GROQ_API_KEY और Groq API status जाँचें।' });
-      }
-      if (status === 503) {
-        return res.status(503).json({ error: 'Gemini AI सेवा अभी व्यस्त है। कृपया कुछ देर बाद फिर कोशिश करें।' });
-      }
-      if (status === 429) {
-        return res.status(429).json({ error: 'Gemini API की अनुरोध सीमा पूरी हो गई है। कृपया बाद में प्रयास करें या Google AI Studio में quota जाँचें।' });
-      }
-      if (status === 401 || status === 403) {
-        return res.status(502).json({ error: 'Gemini API key मान्य नहीं है या इस API की अनुमति नहीं है। Render में GEMINI_API_KEY और AI Studio access जाँचें।' });
-      }
-      if (status === 404) {
-        return res.status(502).json({ error: 'Gemini model उपलब्ध नहीं है। कृपया server configuration जाँचें।' });
-      }
-      return res.status(502).json({ error: 'Gemini AI से फोटो का विश्लेषण नहीं हो पाया। कृपया बाद में फिर कोशिश करें।' });
-    }
-
-    // Weather Priority Boost
-    const latitude = lat || 26.8467;
-    const longitude = lng || 80.9462;
-    const { weatherData, weatherPoints } = await calculateWeatherPriority(aiResult.category, latitude, longitude);
-
-    // Calculate score
-    const sevScores = { kam: 10, madhyam: 25, gambhir: 45, turant: 65 };
-    const sevPoints = sevScores[aiResult.severity];
-    const totalScore = sevPoints + weatherPoints;
-
-    let finalLevel: 'kam' | 'madhyam' | 'gambhir' | 'turant' = aiResult.severity;
-    if (totalScore >= 85) finalLevel = 'turant';
-    else if (totalScore >= 60) finalLevel = 'gambhir';
-    else if (totalScore >= 35) finalLevel = 'madhyam';
-    else finalLevel = 'kam';
+    const weatherRisk = isWeatherRisk(requestedWeatherRisk) ? requestedWeatherRisk : 'normal';
+    const weatherData = makeWeatherData(weatherRisk, 'manual');
+    const priority = calculatePriority({
+      severity,
+      category: selectedCategory,
+      weatherRisk,
+      duplicateCount: 0,
+      pendingHours: 0,
+      publicSafetyImpact: hasPublicSafetyImpact(notes),
+    });
 
     res.json({
       aiAnalysis: aiResult,
-      aiProvider,
-      weather: weatherData,
-      priority: {
-        severityPoints: sevPoints,
-        weatherPoints: weatherPoints,
-        duplicatePoints: 0,
-        pendingDaysPoints: 0,
-        totalScore,
-        level: finalLevel,
-        reason: `AI गंभीरता (${sevPoints} अंक) + ${weatherData.rainAlert ? `मौसम बारिश प्रभाव (+${weatherPoints} अंक)` : 'सामान्य मौसम (0 अंक)'}`,
+      aiProvider: 'local',
+      classification: {
+        ...textClassification,
+        departmentType: departmentTypeForCategory(textClassification.category),
       },
+      imagePrediction,
+      severityAssessment,
+      complaint,
+      weather: weatherData,
+      priority,
     });
   } catch (error) {
-    console.error('Diagnosis error:', error);
-    res.status(500).json({ error: 'AI डायग्नोसिस में त्रुटि हुई। कृपया पुनः प्रयास करें।' });
+    console.error('Local diagnosis error:', error);
+    res.status(500).json({ error: 'समस्या विश्लेषण में त्रुटि हुई। कृपया पुनः प्रयास करें।' });
   }
 });
 
@@ -947,42 +994,46 @@ app.get('/api/complaints', (req: Request, res: Response) => {
     return res.status(401).json({ error: 'लॉगिन आवश्यक है।' });
   }
 
-  // Update hoursElapsed & isLate dynamically based on current time
+  const filters = user.role === 'nagrik'
+    ? { citizenId: user.id }
+    : user.role === 'department'
+      ? { category: user.department }
+      : {};
+  const allComplaints = listComplaints<DbComplaint>();
+  const filteredComplaints = listComplaints<DbComplaint>(filters);
   const now = Date.now();
-  complaints.forEach((c) => {
-    const elapsed = Math.round((now - new Date(c.createdAt).getTime()) / (3600 * 1000));
-    c.hoursElapsed = elapsed;
-    if (c.status !== 'ho_gaya' && elapsed > c.slaHours) {
-      c.isLate = true;
-    }
-  });
-
-  // Filter complaints according to role
-  let filteredComplaints: DbComplaint[] = [];
-
-  if (user.role === 'nagrik') {
-    // Citizen sees ONLY their own complaints
-    filteredComplaints = complaints.filter((c) => c.citizenId === user.id);
-  } else if (user.role === 'department') {
-    // Department sees ONLY complaints of their own department
-    filteredComplaints = complaints.filter((c) => c.category === user.department);
-  } else if (user.role === 'nagar_nigam') {
-    // Nagar Nigam sees ALL complaints across departments
-    filteredComplaints = [...complaints];
-  } else if (user.role === 'admin') {
-    // Admin sees all complaints
-    filteredComplaints = [...complaints];
-  }
 
   // PRIVACY SANITIZATION:
   // If role is 'department' or 'nagar_nigam', STRIP CITIZEN IDENTITY AT SERVER LEVEL
   const sanitized = filteredComplaints.map((item) => {
-    const clone = { ...item };
+    const hoursElapsed = Math.max(0, Math.floor((now - Date.parse(item.createdAt)) / 3_600_000));
+    const duplicateCount = item.status === 'ho_gaya'
+      ? 0
+      : allComplaints.filter((other) =>
+          other.id !== item.id &&
+          other.status !== 'ho_gaya' &&
+          other.category === item.category &&
+          areNearby(item.location, other.location) &&
+          descriptionsAreSimilar(item.description, other.description)
+        ).length;
+    const severity = priorityLevelFromAnalysis(item.aiAnalysis.detectedSeverity);
+    const priority = calculatePriority({
+      severity,
+      category: item.category,
+      weatherRisk: item.weather?.risk || 'normal',
+      duplicateCount,
+      pendingHours: item.status === 'ho_gaya' ? 0 : hoursElapsed,
+      publicSafetyImpact: hasPublicSafetyImpact(item.description),
+    });
+    const clone = {
+      ...item,
+      hoursElapsed,
+      isLate: item.status !== 'ho_gaya' && hoursElapsed > item.slaHours,
+      priority,
+    };
     if (user.role === 'department' || user.role === 'nagar_nigam') {
-      // Stripped completely from API payload!
-      delete (clone as any).citizenId;
-      delete (clone as any).citizenName;
-      delete (clone as any).citizenContact;
+      const { citizenId: _citizenId, citizenName: _citizenName, citizenContact: _citizenContact, ...publicComplaint } = clone;
+      return publicComplaint;
     }
     return clone;
   });
@@ -1008,12 +1059,26 @@ app.post('/api/complaints', async (req: Request, res: Response) => {
     photoUrl,
     location,
     aiAnalysis,
-    priority,
-    weather,
+    weatherRisk: requestedWeatherRisk,
   } = req.body;
 
   if (!title || !category || !photoUrl || !location) {
     return res.status(400).json({ error: 'शिकायत का शीर्षक, विभाग, फोटो एवं स्थान आवश्यक हैं।' });
+  }
+  if (!isDepartmentType(category)) {
+    return res.status(400).json({ error: 'मान्य विभाग चुनें।' });
+  }
+  if (
+    typeof location.lat !== 'number' ||
+    !Number.isFinite(location.lat) ||
+    location.lat < -90 ||
+    location.lat > 90 ||
+    typeof location.lng !== 'number' ||
+    !Number.isFinite(location.lng) ||
+    location.lng < -180 ||
+    location.lng > 180
+  ) {
+    return res.status(400).json({ error: 'शिकायत के लिए मान्य अक्षांश और देशांतर आवश्यक हैं।' });
   }
 
   if (typeof photoUrl !== 'string') {
@@ -1027,26 +1092,44 @@ app.post('/api/complaints', async (req: Request, res: Response) => {
     return res.status(413).json({ error: 'फोटो 4 MB से छोटी होनी चाहिए।' });
   }
 
-  // Count nearby duplicates in same ward or ~500m
-  const duplicates = complaints.filter(
-    (c) =>
-      c.category === category &&
-      Math.abs(c.location.lat - location.lat) < 0.005 &&
-      Math.abs(c.location.lng - location.lng) < 0.005 &&
-      c.status !== 'ho_gaya'
+  const complaintDescription = typeof description === 'string' && description.trim()
+    ? description.trim()
+    : String(title).trim();
+  const duplicates = findNearbyComplaints<DbComplaint>(
+    category,
+    location.lat,
+    location.lng,
+    500
+  ).filter((existing) =>
+    areNearby(location, existing.location, 500) &&
+    descriptionsAreSimilar(complaintDescription, existing.description)
   );
+  const weatherRisk = isWeatherRisk(requestedWeatherRisk) ? requestedWeatherRisk : 'normal';
+  const requestedSeverity = aiAnalysis && typeof aiAnalysis === 'object'
+    ? aiAnalysis.severity ?? aiAnalysis.detectedSeverity
+    : undefined;
+  const detectedSeverity = priorityLevelFromAnalysis(requestedSeverity);
+  const calculatedPriority = calculatePriority({
+    severity: detectedSeverity,
+    category,
+    weatherRisk,
+    duplicateCount: duplicates.length,
+    pendingHours: 0,
+    publicSafetyImpact: hasPublicSafetyImpact(complaintDescription),
+  });
+  const finalLevel = calculatedPriority.level;
 
-  const duplicatePoints = Math.min(30, duplicates.length * 10);
-  const totalScore = (priority?.severityPoints || 45) + (priority?.weatherPoints || 0) + duplicatePoints;
-
-  let finalLevel: 'kam' | 'madhyam' | 'gambhir' | 'turant' = priority?.level || 'madhyam';
-  if (totalScore >= 85) finalLevel = 'turant';
-  else if (totalScore >= 60) finalLevel = 'gambhir';
-  else if (totalScore >= 35) finalLevel = 'madhyam';
-  else finalLevel = 'kam';
-
-  const newId = `comp-${Date.now()}`;
-  const trackingNumber = `NN-2026-${Math.floor(1000 + Math.random() * 9000)}`;
+  const newId = `comp-${randomBytes(12).toString('hex')}`;
+  const trackingNumber = `NN-2026-${randomBytes(4).readUInt32BE(0) % 9000 + 1000}`;
+  const now = new Date().toISOString();
+  const aiAnalysisRecord: DbComplaint['aiAnalysis'] = {
+    problemIdentified: aiAnalysis?.problemIdentified || aiAnalysis?.problemTitle || title,
+    detectedSeverity,
+    detectedCategory: category,
+    severityReason: aiAnalysis?.severityReason || 'स्थानीय नियम-आधारित गंभीरता सुझाव।',
+    aiEstimatedDays: Number(aiAnalysis?.aiEstimatedDays) || 2,
+    aiEtaText: aiAnalysis?.aiEtaText || 'स्थानीय नियमों का अनुमान: 2 दिन (विभागीय पुष्टि आवश्यक)',
+  };
 
   const newComplaint: DbComplaint = {
     id: newId,
@@ -1054,59 +1137,53 @@ app.post('/api/complaints', async (req: Request, res: Response) => {
     citizenId: user.id,
     citizenName: user.name,
     citizenContact: user.emailOrMobile,
-    title,
-    description: description || title,
-    hindiDraft: hindiDraft || title,
-    category: category,
+    title: String(title).trim(),
+    description: complaintDescription,
+    hindiDraft: typeof hindiDraft === 'string' ? hindiDraft : String(title),
+    category,
     photoUrl,
     location: {
-      lat: location.lat || 26.8467,
-      lng: location.lng || 80.9462,
+      lat: location.lat,
+      lng: location.lng,
       address: location.address || 'नागरिक द्वारा दर्ज पता',
       landmark: location.landmark || '',
       ward: location.ward || 'वार्ड 12',
     },
-    aiAnalysis: aiAnalysis || {
-      problemIdentified: title,
-      detectedSeverity: finalLevel,
-      detectedCategory: category,
-      severityReason: 'नागरिक द्वारा फोटो आधारित दर्ज समस्या।',
-      aiEstimatedDays: 2,
-      aiEtaText: 'AI का अंदाज़ा: 2 दिन (AI का अंदाज़ा, पक्का वादा नहीं)',
-    },
-    priority: {
-      severityPoints: priority?.severityPoints || 45,
-      weatherPoints: priority?.weatherPoints || 0,
-      duplicatePoints,
-      pendingDaysPoints: 0,
-      totalScore,
-      level: finalLevel,
-      reason: `गंभीरता (${priority?.severityPoints || 45}) + मौसम (${priority?.weatherPoints || 0}) + इसी क्षेत्र की रिपोर्ट (${duplicatePoints})`,
-    },
-    weather: weather || {
-      temp: 30,
-      precipitationNext48h: 0,
-      precipitationProbability: 10,
-      weatherCondition: 'सामान्य',
-      rainAlert: false,
-    },
+    aiAnalysis: aiAnalysisRecord,
+    priority: calculatedPriority,
+    weather: makeWeatherData(weatherRisk, 'manual'),
     status: 'darj',
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
+    createdAt: now,
+    updatedAt: now,
     isLate: false,
     slaHours: finalLevel === 'turant' ? 24 : finalLevel === 'gambhir' ? 48 : 72,
     hoursElapsed: 0,
     isSampleData: false,
   };
 
-  complaints.unshift(newComplaint);
-
-  if (mongoEnabled) {
-    await persistComplaints(complaints);
-  }
+  saveComplaintUpdate(newComplaint, {
+    actorId: user.id,
+    status: newComplaint.status,
+    note: 'शिकायत दर्ज की गई।',
+    createdAt: now,
+  });
 
   res.status(201).json({
     complaint: newComplaint,
+    duplicateMatches: duplicates.map((duplicate) => ({
+      id: duplicate.id,
+      trackingId: duplicate.trackingId,
+      title: duplicate.title,
+      status: duplicate.status,
+      distanceMeters: Math.round(
+        6_371_000 * 2 * Math.asin(Math.sqrt(
+          Math.sin(((duplicate.location.lat - location.lat) * Math.PI / 180) / 2) ** 2 +
+          Math.cos(location.lat * Math.PI / 180) *
+            Math.cos(duplicate.location.lat * Math.PI / 180) *
+            Math.sin(((duplicate.location.lng - location.lng) * Math.PI / 180) / 2) ** 2
+        ))
+      ),
+    })),
     message: `आपकी शिकायत संख्या ${newComplaint.trackingId} सफलतापूर्वक दर्ज हो गई है।`,
   });
 });
@@ -1119,7 +1196,7 @@ app.patch('/api/complaints/:id/status', async (req: Request, res: Response) => {
   }
 
   const { id } = req.params;
-  const complaint = complaints.find((c) => c.id === id);
+  const complaint = findComplaintById<DbComplaint>(id);
   if (!complaint) {
     return res.status(404).json({ error: 'शिकायत नहीं मिली।' });
   }
@@ -1133,6 +1210,9 @@ app.patch('/api/complaints/:id/status', async (req: Request, res: Response) => {
   }
 
   const { status, departmentEta, departmentNote, resolutionPhotoUrl, resolutionNote } = req.body;
+  if (status !== undefined && status !== 'darj' && status !== 'kaam_chalu' && status !== 'ho_gaya') {
+    return res.status(400).json({ error: 'शिकायत की मान्य स्थिति चुनें।' });
+  }
 
   if (status === 'ho_gaya') {
     if (typeof resolutionPhotoUrl !== 'string' || !resolutionPhotoUrl.startsWith('data:image/')) {
@@ -1169,10 +1249,16 @@ app.patch('/api/complaints/:id/status', async (req: Request, res: Response) => {
   }
 
   complaint.updatedAt = new Date().toISOString();
-
-  if (mongoEnabled) {
-    await persistComplaints(complaints);
-  }
+  saveComplaintUpdate(complaint, {
+    actorId: user.id,
+    status: complaint.status,
+    note: departmentNote ?? resolutionNote ?? '',
+    resolutionPhotoUrl,
+    resolutionNote,
+    departmentEta,
+    assignedTo: departmentNote !== undefined ? user.name : undefined,
+    createdAt: complaint.updatedAt,
+  });
 
   res.json({
     message: 'शिकायत की स्थिति एवं समय सीमा सफलतापूर्वक अपडेट कर दी गई है।',
@@ -1187,41 +1273,8 @@ app.get('/api/analytics/summary', (req: Request, res: Response) => {
     return res.status(403).json({ error: 'केवल नगर निगम या व्यवस्थापक इस रिपोर्ट को देख सकते हैं।' });
   }
 
-  const deptMap: Record<string, { total: number; pending: number; inProgress: number; resolved: number; late: number; critical: number }> = {
-    sadak: { total: 0, pending: 0, inProgress: 0, resolved: 0, late: 0, critical: 0 },
-    safai: { total: 0, pending: 0, inProgress: 0, resolved: 0, late: 0, critical: 0 },
-    bijli: { total: 0, pending: 0, inProgress: 0, resolved: 0, late: 0, critical: 0 },
-    jal: { total: 0, pending: 0, inProgress: 0, resolved: 0, late: 0, critical: 0 },
-  };
-
-  complaints.forEach((c) => {
-    const d = deptMap[c.category] || deptMap['sadak'];
-    d.total++;
-    if (c.status === 'darj') d.pending++;
-    if (c.status === 'kaam_chalu') d.inProgress++;
-    if (c.status === 'ho_gaya') d.resolved++;
-    if (c.isLate && c.status !== 'ho_gaya') d.late++;
-    if (c.priority.level === 'turant') d.critical++;
-  });
-
-  const departmentStats = [
-    { department: 'sadak', nameHindi: 'सड़क एवं PWD', ...deptMap.sadak },
-    { department: 'safai', nameHindi: 'सफाई एवं कचरा प्रबंधन', ...deptMap.safai },
-    { department: 'bijli', nameHindi: 'विद्युत एवं स्ट्रीट लाइट', ...deptMap.bijli },
-    { department: 'jal', nameHindi: 'जल संस्थान व ड्रेनेज', ...deptMap.jal },
-  ];
-
-  const totalComplaints = complaints.length;
-  const totalResolved = complaints.filter((c) => c.status === 'ho_gaya').length;
-  const totalLate = complaints.filter((c) => c.isLate && c.status !== 'ho_gaya').length;
-  const totalCritical = complaints.filter((c) => c.priority.level === 'turant' && c.status !== 'ho_gaya').length;
-
   res.json({
-    totalComplaints,
-    totalResolved,
-    totalLate,
-    totalCritical,
-    departmentStats,
+    ...getComplaintAnalytics(),
     sampleDataNote: 'हॉटस्पॉट मानचित्र एवं वार्ड क्लस्टर में कुछ सिमुलेटेड नमूना डेटा (Sample Data) प्रदर्शित है।',
   });
 });
@@ -1241,10 +1294,34 @@ app.use((error: unknown, _req: Request, res: Response, next: NextFunction) => {
 
 // Setup Vite middleware for fullstack SPA
 async function setupServer() {
-  mongoEnabled = await connectToMongo();
-  if (mongoEnabled) {
-    await syncSeedData(users, complaints);
-  }
+  const normalizedSeedComplaints = seedComplaints.map((complaint) => {
+    const similarOpenComplaints = seedComplaints.filter((other) =>
+      other.id !== complaint.id &&
+      other.status !== 'ho_gaya' &&
+      other.category === complaint.category &&
+      areNearby(complaint.location, other.location) &&
+      descriptionsAreSimilar(complaint.description, other.description)
+    ).length;
+    const pendingHours = complaint.status === 'ho_gaya'
+      ? 0
+      : Math.max(0, Math.floor((Date.now() - Date.parse(complaint.createdAt)) / 3_600_000));
+    const priority = calculatePriority({
+      severity: priorityLevelFromAnalysis(complaint.aiAnalysis.detectedSeverity),
+      category: complaint.category,
+      weatherRisk: complaint.weather.risk,
+      duplicateCount: similarOpenComplaints,
+      pendingHours,
+      publicSafetyImpact: hasPublicSafetyImpact(complaint.description),
+    });
+    return {
+      ...complaint,
+      weather: makeWeatherData(complaint.weather.risk, 'simulated'),
+      priority,
+      hoursElapsed: pendingHours,
+      isLate: complaint.status !== 'ho_gaya' && pendingHours > complaint.slaHours,
+    };
+  });
+  await initializeDatabase(seedUsers, normalizedSeedComplaints);
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({

@@ -247,7 +247,7 @@ export const NagarNigamView: React.FC<NagarNigamViewProps> = ({
                   प्राथमिकता रैंक सूची (City-Wide Dynamic Priority Ranking)
                 </h3>
                 <p className="text-xs text-slate-500">
-                  AI गंभीरता + ओपन-मेटियो बारिश प्रभाव + डुप्लीकेट क्लस्टर + लंबित दिनों के आधार पर क्रमबद्ध
+                  गंभीरता + स्थानीय मौसम जोखिम + मिलती-जुलती रिपोर्ट + लंबित अवधि + सार्वजनिक सुरक्षा
                 </p>
               </div>
             </div>
@@ -278,6 +278,9 @@ export const NagarNigamView: React.FC<NagarNigamViewProps> = ({
                     <div className="text-right">
                       <span className="text-sm font-extrabold text-red-600">{c.priority?.totalScore} अंक</span>
                       <span className="block text-[10px] text-slate-500">{c.priority?.level?.toUpperCase()}</span>
+                      <span className="block max-w-[260px] text-left text-[10px] text-slate-500">
+                        {c.priority?.reason}
+                      </span>
                     </div>
                     {/* Status badge */}
                     <span
@@ -311,7 +314,7 @@ export const NagarNigamView: React.FC<NagarNigamViewProps> = ({
               शहर का हॉटस्पॉट मानचित्र (Civic Hotspot Density Map)
             </h3>
             <p className="text-xs text-slate-500 mb-3">
-              यह नक्शा अति-गंभीर समस्याओं के क्लस्टर और आगामी बारिश से संभावित जलभराव क्षेत्रों को प्रदर्शित करता है।
+              यह नक्शा शिकायत क्लस्टर और मैन्युअल / सिम्युलेटेड मौसम जोखिम दिखाता है; यह लाइव मौसम पूर्वानुमान नहीं है।
             </p>
             <HotspotMap
               complaints={complaints}

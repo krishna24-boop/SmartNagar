@@ -155,7 +155,7 @@ export const HotspotMap: React.FC<HotspotMapProps> = ({
           ${
             c.departmentEta
               ? `<div style="font-size: 10px; color: #0284c7; margin-top: 4px; font-weight: 600;">विभाग समय: ${c.departmentEta}</div>`
-              : `<div style="font-size: 10px; color: #64748b; margin-top: 4px;">${c.aiAnalysis?.aiEtaText || 'AI का अंदाज़ा: 2 दिन'}</div>`
+              : `<div style="font-size: 10px; color: #64748b; margin-top: 4px;">${c.aiAnalysis?.aiEtaText || 'स्थानीय नियमों का अनुमान: 2 दिन'}</div>`
           }
         </div>
       `;

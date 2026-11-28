@@ -1,6 +1,6 @@
 {
   "name": "SmartNagar - AI Civic Redressal & Smart Nigam Portal",
-  "description": "AI-powered civic complaint redressal platform with weather-driven dynamic priority scoring, privacy-first citizen data protection, and real-time municipal tracking.",
+  "description": "API-key-free civic complaint redressal platform with local rule-based diagnosis, SQLite persistence, manually selected weather risk, and municipal tracking.",
   "requestFramePermissions": ["geolocation"],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": ["LOCAL_COMPLAINT_INTELLIGENCE", "SQLITE_PERSISTENCE", "OPTIONAL_LOCAL_IMAGE_CLASSIFIER"]
 }

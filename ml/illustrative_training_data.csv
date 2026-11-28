@@ -1,0 +1,33 @@
+text,category
+Deep pothole on the main road causing accidents,road_pothole
+सड़क पर बड़ा गड्ढा है,road_pothole
+Footpath is broken near the market,road_pothole
+Highway surface damaged with cracks,road_pothole
+मुख्य सड़क की मरम्मत की जरूरत है,road_pothole
+Sadak par pothole se traffic slow ho gaya,road_pothole
+पैदल पथ टूटा है near school,road_pothole
+Road ka khadda is dangerous for bikes,road_pothole
+Garbage pile not collected for days,garbage_sanitation
+सड़क किनारे कचरे का ढेर जमा है,garbage_sanitation
+Public dustbin overflowing with trash,garbage_sanitation
+"Safai nahi hui, गंदगी फैली है",garbage_sanitation
+Market litter and waste need pickup,garbage_sanitation
+कूड़ेदान भरा हुआ है और कूड़ा बाहर है,garbage_sanitation
+Garbage collection truck did not visit,garbage_sanitation
+कचरा जमा होने से बदबू आ रही है,garbage_sanitation
+Blocked drainage causing waterlogging,drainage_waterlogging
+नाली जाम होने से जलभराव हो रहा है,drainage_waterlogging
+Sewer overflow near residential street,drainage_waterlogging
+बारिश में सड़क पर पानी भर गया है,drainage_waterlogging
+Drain pipe leak is flooding the footpath,drainage_waterlogging
+सीवर का पानी सड़क पर बह रहा है,drainage_waterlogging
+"Nala is blocked, pani bhar raha hai",drainage_waterlogging
+Drainage system needs cleaning,drainage_waterlogging
+Exposed live wire hanging over sidewalk,electricity_streetlights
+बिजली का खुला तार सड़क पर लटक रहा है,electricity_streetlights
+Streetlight not working near school,electricity_streetlights
+Transformer sparking at night,electricity_streetlights
+स्ट्रीट लाइट खराब है,electricity_streetlights
+Street lamp pole leaning dangerously,electricity_streetlights
+Bijli ka taar toot kar latak raha hai,electricity_streetlights
+Power line sparking near market,electricity_streetlights

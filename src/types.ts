@@ -1,7 +1,29 @@
 export type UserRole = 'nagrik' | 'department' | 'nagar_nigam' | 'admin';
 export type DepartmentType = 'sadak' | 'safai' | 'bijli' | 'jal';
+export type CivicImageCategory =
+  | 'pothole'
+  | 'garbage'
+  | 'drainage'
+  | 'streetlight_electrical';
+export type ImagePredictionStatus =
+  | 'predicted'
+  | 'low_confidence'
+  | 'unavailable'
+  | 'invalid_image';
 export type ComplaintStatus = 'darj' | 'kaam_chalu' | 'ho_gaya';
 export type PriorityLevel = 'kam' | 'madhyam' | 'gambhir' | 'turant';
+export type WeatherRisk = 'normal' | 'light_rain' | 'heavy_rain' | 'flood';
+
+export interface LocalImagePrediction {
+  status: ImagePredictionStatus;
+  category: CivicImageCategory | null;
+  candidateCategory: CivicImageCategory | null;
+  departmentType: DepartmentType | null;
+  confidence: number;
+  threshold: number;
+  modelAvailable: boolean;
+  reasonCode: string | null;
+}
 
 export interface User {
   id: string;
@@ -13,11 +35,9 @@ export interface User {
 }
 
 export interface WeatherData {
-  temp: number;
-  precipitationNext48h: number; // in mm
-  precipitationProbability: number; // 0-100%
-  weatherCondition: string;
-  rainAlert: boolean;
+  risk: WeatherRisk;
+  source: 'manual' | 'simulated';
+  label: string;
 }
 
 export interface PriorityBreakdown {
@@ -25,6 +45,7 @@ export interface PriorityBreakdown {
   weatherPoints: number;
   duplicatePoints: number;
   pendingDaysPoints: number;
+  publicSafetyPoints: number;
   totalScore: number;
   level: PriorityLevel;
   reason: string;

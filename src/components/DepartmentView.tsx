@@ -321,13 +321,24 @@ export const DepartmentView: React.FC<DepartmentViewProps> = ({
                     </div>
                   </div>
 
-                  {/* Weather Risk Factor */}
-                  {c.weather?.rainAlert && (
-                    <div className="p-2.5 bg-blue-50 border border-blue-200 rounded-xl text-xs text-blue-900 flex items-center gap-2">
-                      <CloudRain className="w-4 h-4 text-blue-600 shrink-0" />
+                  {/* Locally selected/simulated weather risk */}
+                  {c.weather && (
+                    <div className="p-2.5 bg-blue-50 border border-blue-200 rounded-xl text-xs text-blue-900 flex items-start gap-2">
+                      <CloudRain className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
                       <div className="text-[11px]">
-                        <strong>मौसम प्रभाव:</strong> 48h में {c.weather.precipitationNext48h}mm वर्षा पूर्वानुमान — प्राथमिकता में +{c.priority?.weatherPoints || 25} अंक जोड़े गए।
+                        <strong>मौसम जोखिम ({c.weather.source === 'manual' ? 'मैन्युअल चयन' : 'सिम्युलेटेड नमूना'}):</strong>{' '}
+                        {c.weather.label} — प्राथमिकता में +{c.priority?.weatherPoints || 0} अंक।
                       </div>
+                    </div>
+                  )}
+
+                  {c.priority && (
+                    <div className="grid grid-cols-2 gap-1 p-2.5 bg-indigo-50 border border-indigo-100 rounded-xl text-[11px] text-indigo-950">
+                      <span>गंभीरता: +{c.priority.severityPoints}</span>
+                      <span>मौसम जोखिम: +{c.priority.weatherPoints}</span>
+                      <span>समान शिकायतें: +{c.priority.duplicatePoints}</span>
+                      <span>लंबित अवधि: +{c.priority.pendingDaysPoints}</span>
+                      <span>सार्वजनिक सुरक्षा: +{c.priority.publicSafetyPoints}</span>
                     </div>
                   )}
 
@@ -347,9 +358,9 @@ export const DepartmentView: React.FC<DepartmentViewProps> = ({
                         </span>
                       ) : (
                         <div className="font-bold text-amber-800">
-                          {c.aiAnalysis?.aiEtaText || 'AI का अंदाज़ा: 2 दिन'}
+                          {c.aiAnalysis?.aiEtaText || 'स्थानीय नियमों का अनुमान: 2 दिन'}
                           <span className="block text-[10px] text-amber-600">
-                            (AI का अंदाज़ा, पक्का वादा नहीं)
+                            (स्थानीय अनुमान, विभागीय समय-सीमा नहीं)
                           </span>
                         </div>
                       )}

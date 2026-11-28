@@ -1,6 +1,23 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Complaint, User, PriorityLevel, DepartmentType } from '../types';
+import {
+  Complaint,
+  User,
+  PriorityLevel,
+  DepartmentType,
+  CivicImageCategory,
+  LocalImagePrediction,
+  WeatherRisk,
+} from '../types';
 import { checkImageBlur, BlurCheckResult } from '../lib/blurDetection';
+import {
+  complaintCategoryForDepartmentType,
+  generateHindiComplaint,
+} from '../lib/complaintEngine';
+import {
+  calculatePriority,
+  hasPublicSafetyImpact,
+  makeWeatherData,
+} from '../lib/priorityEngine';
 import { Language, TranslationBoundary } from '../Language';
 import {
   Camera,
@@ -19,14 +36,53 @@ import {
   Info,
   RefreshCw,
   Eye,
+  Mic,
+  MicOff,
 } from 'lucide-react';
 
 const IMAGE_FETCH_TIMEOUT_MS = 15_000;
 const AI_DIAGNOSIS_TIMEOUT_MS = 45_000;
 
+interface SpeechRecognitionResultLike extends ArrayLike<{ transcript: string }> {
+  isFinal: boolean;
+}
+
+interface SpeechRecognitionEventLike {
+  resultIndex: number;
+  results: ArrayLike<SpeechRecognitionResultLike>;
+}
+
+interface SpeechRecognitionLike {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: { error: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+type SpeechRecognitionWindow = Window & {
+  SpeechRecognition?: new () => SpeechRecognitionLike;
+  webkitSpeechRecognition?: new () => SpeechRecognitionLike;
+};
+
+const IMAGE_CATEGORY_LABELS: Record<CivicImageCategory, string> = {
+  pothole: 'सड़क गड्ढा (Pothole)',
+  garbage: 'कचरा (Garbage)',
+  drainage: 'जल निकासी (Drainage)',
+  streetlight_electrical: 'स्ट्रीटलाइट / बिजली (Streetlight / Electrical)',
+};
+
+function isDepartmentType(value: unknown): value is DepartmentType {
+  return value === 'sadak' || value === 'safai' || value === 'bijli' || value === 'jal';
+}
+
 interface NagrikViewProps {
   currentUser: User;
   diagnosisToken: string;
+  onDiagnosisTokenChange: (token: string) => void;
   onComplaintCreated: () => void;
   complaints: Complaint[];
   loadingComplaints: boolean;
@@ -36,6 +92,7 @@ interface NagrikViewProps {
 export const NagrikView: React.FC<NagrikViewProps> = ({
   currentUser,
   diagnosisToken,
+  onDiagnosisTokenChange,
   onComplaintCreated,
   complaints,
   loadingComplaints,
@@ -48,10 +105,23 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
   const [photoBase64, setPhotoBase64] = useState<string | null>(null);
   const [blurResult, setBlurResult] = useState<BlurCheckResult | null>(null);
   const [blurWarningDismissed, setBlurWarningDismissed] = useState(false);
+  const [issueNotes, setIssueNotes] = useState('');
+  const [isListening, setIsListening] = useState(false);
+  const [speechError, setSpeechError] = useState<string | null>(null);
+  const [complaintDescription, setComplaintDescription] = useState('');
+  const [departmentName, setDepartmentName] = useState('');
+  const [suggestedAction, setSuggestedAction] = useState('');
+  const [classificationConfidence, setClassificationConfidence] = useState<number | null>(null);
+  const [classificationNotice, setClassificationNotice] = useState<string | null>(null);
+  const [imagePrediction, setImagePrediction] = useState<LocalImagePrediction | null>(null);
+  const [manualCategoryConfirmed, setManualCategoryConfirmed] = useState(false);
+  const requiresManualCategory = Boolean(
+    imagePrediction && imagePrediction.status !== 'predicted' && !manualCategoryConfirmed
+  );
 
   const [analyzingAi, setAnalyzingAi] = useState(false);
   const [aiDiagnosed, setAiDiagnosed] = useState<any | null>(null);
-  const [aiProvider, setAiProvider] = useState<'gemini' | 'groq' | null>(null);
+  const [diagnosisSource, setDiagnosisSource] = useState<'local' | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
 
   const [title, setTitle] = useState('');
@@ -63,13 +133,65 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
   const [lng, setLng] = useState(80.9412);
   const [gettingLocation, setGettingLocation] = useState(false);
 
-  const [weatherData, setWeatherData] = useState<any | null>(null);
+  const [weatherRisk, setWeatherRisk] = useState<WeatherRisk>('normal');
+  const [weatherData, setWeatherData] = useState(() => makeWeatherData('normal'));
   const [priorityBreakdown, setPriorityBreakdown] = useState<any | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [submitSuccess, setSubmitSuccess] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
+  const speechRecognitionRef = useRef<SpeechRecognitionLike | null>(null);
+
+  useEffect(() => () => speechRecognitionRef.current?.stop(), []);
+
+  const toggleIssueDictation = () => {
+    if (isListening) {
+      speechRecognitionRef.current?.stop();
+      return;
+    }
+
+    const speechWindow = window as SpeechRecognitionWindow;
+    const Recognition = speechWindow.SpeechRecognition || speechWindow.webkitSpeechRecognition;
+    if (!Recognition) {
+      setSpeechError('इस ब्राउज़र में आवाज़ से लिखने की सुविधा उपलब्ध नहीं है।');
+      return;
+    }
+
+    setSpeechError(null);
+    const recognition = new Recognition();
+    recognition.lang = language === 'hi' ? 'hi-IN' : 'en-IN';
+    recognition.continuous = true;
+    recognition.interimResults = false;
+    recognition.onresult = (event) => {
+      const transcript = Array.from(event.results)
+        .slice(event.resultIndex)
+        .filter((result) => result.isFinal)
+        .map((result) => result[0].transcript.trim())
+        .filter(Boolean)
+        .join(' ');
+      if (transcript) {
+        setIssueNotes((current) => `${current.trim()}${current.trim() ? ' ' : ''}${transcript}`);
+      }
+    };
+    recognition.onerror = (event) => {
+      setSpeechError(
+        event.error === 'not-allowed' || event.error === 'service-not-allowed'
+          ? 'माइक की अनुमति दें, फिर दोबारा कोशिश करें।'
+          : 'आवाज़ समझने में समस्या हुई। कृपया दोबारा कोशिश करें।'
+      );
+      setIsListening(false);
+    };
+    recognition.onend = () => setIsListening(false);
+    speechRecognitionRef.current = recognition;
+
+    try {
+      recognition.start();
+      setIsListening(true);
+    } catch {
+      setSpeechError('माइक शुरू नहीं हो सका। कृपया दोबारा कोशिश करें।');
+    }
+  };
 
   // Sample photos for 1-click easy testing in browser/iframe
   const sampleCivicPhotos = [
@@ -96,20 +218,27 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
   ];
 
   // Handle Photo selection & Browser Blur Detection
-  const handlePhotoSelect = async (dataUrl: string) => {
+  const handlePhotoSelect = async (dataUrl: string, notes = issueNotes) => {
     setPhotoBase64(dataUrl);
     setBlurWarningDismissed(false);
     setSubmitSuccess(null);
     setAiDiagnosed(null);
     setAiError(null);
-    setAiProvider(null);
+    setDiagnosisSource(null);
+    setComplaintDescription('');
+    setDepartmentName('');
+    setSuggestedAction('');
+    setClassificationConfidence(null);
+    setClassificationNotice(null);
+    setImagePrediction(null);
+    setManualCategoryConfirmed(false);
 
     // 1. Browser Photo Quality Check
     const quality = await checkImageBlur(dataUrl);
     setBlurResult(quality);
 
-    // 2. Trigger AI Diagnosis
-    triggerAiDiagnosis(dataUrl);
+    // 2. Run the local rule-based diagnosis
+    triggerAiDiagnosis(dataUrl, notes);
   };
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -139,7 +268,9 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
   };
 
   // Convert remote sample image to base64
-  const handleSamplePhoto = async (url: string) => {
+  const handleSamplePhoto = async (url: string, title: string, sampleCategory: DepartmentType) => {
+    setIssueNotes(title);
+    setCategory(sampleCategory);
     try {
       const res = await fetch(url, { signal: AbortSignal.timeout(IMAGE_FETCH_TIMEOUT_MS) });
       if (!res.ok) {
@@ -156,7 +287,7 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
       const reader = new FileReader();
       reader.onloadend = () => {
         if (typeof reader.result === 'string') {
-          handlePhotoSelect(reader.result);
+          handlePhotoSelect(reader.result, title);
         } else {
           setAiError('नमूना फोटो पढ़ी नहीं जा सकी। कृपया अपनी फोटो अपलोड करें।');
         }
@@ -168,46 +299,158 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
     }
   };
 
-  // Call Server-Side AI Diagnosis
-  const triggerAiDiagnosis = async (imgBase64: string) => {
+  // Call the server-side local diagnosis endpoint
+  const triggerAiDiagnosis = async (imgBase64: string, notes: string) => {
     setAnalyzingAi(true);
     try {
-      const res = await fetch('/api/ai/diagnose', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${diagnosisToken}`,
-        },
-        body: JSON.stringify({
-          imageBase64: imgBase64,
-          lat,
-          lng,
-        }),
-        signal: AbortSignal.timeout(AI_DIAGNOSIS_TIMEOUT_MS),
-      });
+      const requestDiagnosis = (token: string) =>
+        fetch('/api/ai/diagnose', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            imageBase64: imgBase64,
+            userNotes: notes,
+            category,
+            weatherRisk,
+          }),
+          signal: AbortSignal.timeout(AI_DIAGNOSIS_TIMEOUT_MS),
+        });
+
+      let res = await requestDiagnosis(diagnosisToken);
+      if (res.status === 401) {
+        const sessionRes = await fetch('/api/auth/diagnosis-session', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${currentUser.id}` },
+        });
+        const sessionData = await sessionRes.json();
+        if (!sessionRes.ok || typeof sessionData.diagnosisToken !== 'string') {
+          throw new Error(sessionData.error || 'लॉगिन सत्र समाप्त हो गया है। कृपया दोबारा लॉगिन करें।');
+        }
+
+        onDiagnosisTokenChange(sessionData.diagnosisToken);
+        res = await requestDiagnosis(sessionData.diagnosisToken);
+      }
 
       const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.error || 'AI विश्लेषण नहीं हो पाया। कृपया दोबारा प्रयास करें।');
+        throw new Error(data.error || 'समस्या विश्लेषण नहीं हो पाया। कृपया दोबारा प्रयास करें।');
       }
       if (!data.aiAnalysis) {
-        throw new Error('AI से मान्य विश्लेषण नहीं मिला। कृपया दोबारा प्रयास करें।');
+        throw new Error('मान्य समस्या विश्लेषण नहीं मिला। कृपया दोबारा प्रयास करें।');
       }
       setAiDiagnosed(data.aiAnalysis);
-      if (data.aiProvider === 'gemini' || data.aiProvider === 'groq') {
-        setAiProvider(data.aiProvider);
+      if (data.aiProvider === 'local') {
+        setDiagnosisSource('local');
       }
-      setTitle(data.aiAnalysis.problemTitle);
-      setCategory(data.aiAnalysis.category);
-      setHindiDraft(data.aiAnalysis.hindiDraft);
+      const prediction = data.imagePrediction as LocalImagePrediction | undefined;
+      setImagePrediction(prediction || null);
+      const classification = data.classification;
+      if (classification && typeof classification.confidence === 'number') {
+        setClassificationConfidence(classification.confidence);
+        if (prediction?.status === 'predicted' && prediction.departmentType) {
+          setCategory(prediction.departmentType);
+          setClassificationNotice(null);
+        } else if (classification.status === 'classified' && isDepartmentType(classification.departmentType)) {
+          setCategory(classification.departmentType);
+          setClassificationNotice(null);
+        } else if (classification.category) {
+          setClassificationNotice(null);
+        } else {
+          setClassificationNotice('श्रेणी स्पष्ट नहीं हुई। कृपया विभाग स्वयं चुनें और शिकायत जाँचें।');
+        }
+      } else if (prediction?.status === 'predicted' && prediction.departmentType) {
+        setCategory(prediction.departmentType);
+        setClassificationNotice(null);
+      } else if (!prediction) {
+        setCategory(data.aiAnalysis.category);
+        setClassificationNotice(null);
+      }
+      const complaint = data.complaint || data.aiAnalysis;
+      setTitle(complaint.title || data.aiAnalysis.problemTitle);
+      setComplaintDescription(complaint.hindiDescription || data.aiAnalysis.hindiDescription || '');
+      setDepartmentName(complaint.departmentName || data.aiAnalysis.departmentName || '');
+      setSuggestedAction(complaint.suggestedAction || data.aiAnalysis.suggestedAction || '');
+      setHindiDraft(complaint.hindiDraft || data.aiAnalysis.hindiDraft);
       setWeatherData(data.weather);
       setPriorityBreakdown(data.priority);
     } catch (err) {
       console.error('Diagnosis failed:', err);
-      setAiError(err instanceof Error ? err.message : 'AI विश्लेषण नहीं हो पाया। कृपया दोबारा प्रयास करें।');
+      setAiError(err instanceof Error ? err.message : 'समस्या विश्लेषण नहीं हो पाया। कृपया दोबारा प्रयास करें।');
     } finally {
       setAnalyzingAi(false);
     }
+  };
+
+  const handleManualSeverityCorrection = (level: PriorityLevel) => {
+    if (!aiDiagnosed) return;
+
+    setAiDiagnosed((current: typeof aiDiagnosed) => ({
+      ...current,
+      severity: level,
+      severityReason: `नागरिक द्वारा गंभीरता को ${getPriorityBadge(level).label} में संशोधित किया गया।`,
+    }));
+    setPriorityBreakdown(calculatePriority({
+      severity: level,
+      category,
+      weatherRisk,
+      duplicateCount: 0,
+      pendingHours: 0,
+      publicSafetyImpact: hasPublicSafetyImpact(issueNotes || complaintDescription),
+    }));
+  };
+
+  const handleWeatherRiskChange = (risk: WeatherRisk) => {
+    setWeatherRisk(risk);
+    setWeatherData(makeWeatherData(risk));
+    if (aiDiagnosed) {
+      setPriorityBreakdown(calculatePriority({
+        severity: aiDiagnosed.severity as PriorityLevel,
+        category,
+        weatherRisk: risk,
+        duplicateCount: 0,
+        pendingHours: 0,
+        publicSafetyImpact: hasPublicSafetyImpact(issueNotes || complaintDescription),
+      }));
+    }
+  };
+
+  const handleManualCategoryCorrection = (selected: DepartmentType) => {
+    const generated = generateHindiComplaint(complaintCategoryForDepartmentType(selected));
+    setCategory(selected);
+    setManualCategoryConfirmed(true);
+    setClassificationNotice(null);
+    setTitle(generated.title);
+    setComplaintDescription(generated.hindiDescription);
+    setHindiDraft(generated.hindiDraft);
+    setDepartmentName(generated.departmentName);
+    setSuggestedAction(generated.suggestedAction);
+    if (aiDiagnosed) {
+      setPriorityBreakdown(calculatePriority({
+        severity: aiDiagnosed.severity as PriorityLevel,
+        category: selected,
+        weatherRisk,
+        duplicateCount: 0,
+        pendingHours: 0,
+        publicSafetyImpact: hasPublicSafetyImpact(issueNotes || complaintDescription),
+      }));
+    }
+    setAiDiagnosed((current: typeof aiDiagnosed) =>
+      current
+        ? {
+            ...current,
+            category: selected,
+            detectedCategory: selected,
+            problemIdentified: generated.title,
+            hindiDescription: generated.hindiDescription,
+            hindiDraft: generated.hindiDraft,
+            departmentName: generated.departmentName,
+            suggestedAction: generated.suggestedAction,
+          }
+        : current
+    );
   };
 
   // Browser Geolocation
@@ -239,6 +482,10 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
       alert('कृपया समस्या की फोटो खींचें या अपलोड करें।');
       return;
     }
+    if (requiresManualCategory) {
+      alert('कृपया पहले विभाग मैन्युअल रूप से चुनें या पुष्टि करें।');
+      return;
+    }
 
     setSubmitting(true);
     try {
@@ -251,7 +498,7 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
         },
         body: JSON.stringify({
           title,
-          description: title,
+          description: complaintDescription || issueNotes || title,
           hindiDraft,
           category,
           photoUrl: photoBase64,
@@ -267,10 +514,10 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
             detectedCategory: category,
             severityReason: 'नागरिक द्वारा दर्ज समस्या',
             aiEstimatedDays: 2,
-            aiEtaText: 'AI का अंदाज़ा: 2 दिन (AI का अंदाज़ा, पक्का वादा नहीं)',
+            aiEtaText: 'स्थानीय नियमों का अनुमान: 2 दिन (विभागीय पुष्टि आवश्यक)',
           },
           priority: priorityBreakdown,
-          weather: weatherData,
+          weatherRisk,
         }),
       });
 
@@ -348,8 +595,46 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
                 1. समस्या की फोटो लें या अपलोड करें
               </h3>
               <p className="text-xs text-slate-500 mb-4">
-                कैमरा से फोटो खींचें। ब्राउज़र स्वतः फोटो की स्पष्टता जाँचेगा।
+                फोटो की स्थानीय जाँच होगी; स्पष्टता ब्राउज़र में जाँची जाएगी।
               </p>
+
+              <div className="mb-4">
+                <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+                  <label htmlFor="issue-notes" className="text-xs font-bold text-slate-700">
+                    समस्या का विवरण (स्थानीय नियम-आधारित सुझाव के लिए)
+                  </label>
+                  <button
+                    type="button"
+                    onClick={toggleIssueDictation}
+                    aria-label={isListening ? 'आवाज़ से लिखना बंद करें' : 'आवाज़ से लिखें'}
+                    aria-pressed={isListening}
+                    className={`shrink-0 rounded-lg border px-3 py-1.5 flex items-center gap-1.5 text-xs font-bold shadow-sm transition-colors ${
+                      isListening
+                        ? 'border-rose-300 bg-rose-50 text-rose-700'
+                        : 'border-blue-300 bg-blue-50 text-blue-700 hover:bg-blue-100'
+                    }`}
+                  >
+                    {isListening ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+                    {isListening ? 'बंद करें' : 'बोलकर लिखें'}
+                  </button>
+                </div>
+                <textarea
+                  id="issue-notes"
+                  rows={2}
+                  value={issueNotes}
+                  onChange={(event) => setIssueNotes(event.target.value)}
+                  placeholder="जैसे: सड़क पर गहरा गड्ढा, बिजली का खुला तार, नाले में जलभराव या कचरे का ढेर"
+                  className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                />
+                {speechError && (
+                  <span role="alert" className="mt-1 block text-[10px] text-rose-700">
+                    {speechError}
+                  </span>
+                )}
+                <span className="mt-1 block text-[10px] text-slate-500">
+                  स्थानीय मॉडल उपलब्ध होने पर फोटो का वर्गीकरण करेगा। विवरण से नियम-आधारित सुझाव भी मिलेगा।
+                </span>
+              </div>
 
               {/* Photo Box */}
               <div
@@ -382,6 +667,11 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
                     </div>
                   </div>
                 )}
+                {classificationNotice && (
+                  <div className="p-3 bg-amber-50 border border-amber-200 text-amber-900 rounded-xl text-xs">
+                    {classificationNotice}
+                  </div>
+                )}
                 <input
                   type="file"
                   ref={fileInputRef}
@@ -390,6 +680,50 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
                   className="hidden"
                 />
               </div>
+              {photoBase64 && (
+                <div
+                  aria-live="polite"
+                  className={`mt-3 p-3 rounded-xl border text-xs ${
+                    imagePrediction?.status === 'predicted'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : 'bg-amber-50 border-amber-200 text-amber-900'
+                  }`}
+                >
+                  <div className="font-bold mb-1">स्थानीय फोटो वर्गीकरण</div>
+                  {analyzingAi && !imagePrediction && (
+                    <p>फोटो का स्थानीय वर्गीकरण चल रहा है...</p>
+                  )}
+                  {imagePrediction?.status === 'predicted' && imagePrediction.category && (
+                    <p>
+                      फोटो से पहचानी गई समस्या: {IMAGE_CATEGORY_LABELS[imagePrediction.category]}
+                      {' · '}भरोसा {Math.round(imagePrediction.confidence * 100)}%
+                    </p>
+                  )}
+                  {imagePrediction?.status === 'low_confidence' && (
+                    <p>
+                      संभावित समस्या (कम भरोसा):{' '}
+                      {imagePrediction.candidateCategory
+                        ? IMAGE_CATEGORY_LABELS[imagePrediction.candidateCategory]
+                        : 'स्पष्ट नहीं'}
+                      {' · '}भरोसा {Math.round(imagePrediction.confidence * 100)}%।
+                      {manualCategoryConfirmed
+                        ? ' विभाग मैन्युअली चुना गया; कृपया जाँचें।'
+                        : ' कृपया नीचे विभाग स्वयं चुनें।'}
+                    </p>
+                  )}
+                  {imagePrediction?.status === 'unavailable' && (
+                    <p>
+                      स्थानीय इमेज मॉडल उपलब्ध नहीं है।
+                      {manualCategoryConfirmed
+                        ? ' विभाग मैन्युअली चुना गया; कृपया जाँचें।'
+                        : ' कृपया नीचे विभाग स्वयं चुनें।'}
+                    </p>
+                  )}
+                  {imagePrediction?.status === 'invalid_image' && (
+                    <p>मॉडल फोटो पढ़ नहीं पाया। कृपया दूसरी फोटो चुनें और विभाग स्वयं जाँचें।</p>
+                  )}
+                </div>
+              )}
               <input
                 type="file"
                 ref={cameraInputRef}
@@ -416,7 +750,6 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
                   कैमरा खोलें
                 </button>
               </div>
-
               {/* Browser Photo Quality Warning (if blurry) */}
               {blurResult && blurResult.isBlurry && !blurWarningDismissed && (
                 <div className="mt-3 p-3.5 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900 space-y-2 animate-in fade-in">
@@ -465,7 +798,7 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
                     <button
                       key={idx}
                       type="button"
-                      onClick={() => handleSamplePhoto(s.url)}
+                      onClick={() => handleSamplePhoto(s.url, s.title, s.cat)}
                       className="p-2 text-left rounded-xl border border-slate-200 hover:border-blue-400 hover:bg-blue-50/50 transition-all text-xs flex items-center gap-2"
                     >
                       <img src={s.url} alt={s.title} className="w-8 h-8 rounded-lg object-cover" />
@@ -478,27 +811,43 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
               </div>
             </div>
 
-            {/* Weather factor live widget */}
+            <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
+              <label className="block text-xs font-bold text-slate-800 mb-2">
+                स्थानीय मौसम जोखिम चुनें
+                <select
+                  value={weatherRisk}
+                  onChange={(event) => handleWeatherRiskChange(event.target.value as WeatherRisk)}
+                  className="mt-2 w-full px-3 py-2 text-sm rounded-xl border border-slate-300 bg-white"
+                >
+                  <option value="normal">सामान्य मौसम</option>
+                  <option value="light_rain">हल्की वर्षा</option>
+                  <option value="heavy_rain">भारी वर्षा</option>
+                  <option value="flood">बाढ़ जोखिम</option>
+                </select>
+              </label>
+              <p className="text-[11px] text-slate-500">
+                यह जोखिम नागरिक द्वारा मैन्युअल रूप से चुना गया है; यह लाइव मौसम पूर्वानुमान नहीं है।
+              </p>
+            </div>
+
+            {/* Local weather-risk factor */}
             {weatherData && (
               <div className="bg-gradient-to-br from-sky-500 to-blue-700 text-white p-4 rounded-2xl shadow-sm">
                 <div className="flex items-center justify-between mb-2">
                   <span className="text-xs font-bold uppercase tracking-wider text-sky-100 flex items-center gap-1.5">
                     <CloudRain className="w-4 h-4" />
-                    लाइव मौसम पूर्वानुमान (Open-Meteo)
+                    स्थानीय मौसम जोखिम
                   </span>
-                  <span className="text-xs bg-white/20 px-2 py-0.5 rounded-md font-semibold">
-                    {weatherData.temp}°C
+                  <span className="text-[10px] bg-white/20 px-2 py-0.5 rounded-md font-semibold">
+                    {weatherData.source === 'manual' ? 'मैन्युअल चयन' : 'सिम्युलेटेड नमूना'}
                   </span>
                 </div>
                 <div className="space-y-1.5 text-xs">
-                  <div className="font-semibold text-sm">{weatherData.weatherCondition}</div>
-                  <div className="text-sky-100 text-[11px]">
-                    अगले 48 घंटे में अनुमानित वर्षा: <strong>{weatherData.precipitationNext48h} mm</strong> (सम्भावना: {weatherData.precipitationProbability}%)
-                  </div>
-                  {weatherData.rainAlert && (
+                  <div className="font-semibold text-sm">{weatherData.label}</div>
+                  {priorityBreakdown?.weatherPoints > 0 && (
                     <div className="mt-2 bg-amber-400 text-amber-950 font-bold px-2.5 py-1 rounded-lg text-[11px] flex items-center gap-1.5">
                       <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                      बारिश से जलभराव/गड्ढा खतरा: प्राथमिकता स्कोर में +25 अंक की वृद्धि!
+                      प्राथमिकता स्कोर में मौसम प्रभाव: +{priorityBreakdown.weatherPoints} अंक
                     </div>
                   )}
                 </div>
@@ -506,22 +855,27 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
             )}
           </div>
 
-          {/* Right Column: AI Diagnosis, Hindi Draft & Submission Form */}
+          {/* Right Column: Local diagnosis, Hindi draft & submission form */}
           <div className="lg:col-span-7 space-y-4">
             <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-xs space-y-5">
               <div className="flex items-center justify-between border-b border-slate-100 pb-3">
                 <h3 className="font-bold text-sm text-slate-900 flex items-center gap-2">
                   <Sparkles className="w-4 h-4 text-purple-600" />
-                  2. AI समस्या विश्लेषण एवं प्रारूप (AI Diagnosis)
+                  2. स्थानीय समस्या विश्लेषण एवं प्रारूप
                 </h3>
+                {classificationConfidence !== null && (
+                  <span className="text-[11px] text-slate-600 font-semibold">
+                    विवरण वर्गीकरण भरोसा: {Math.round(classificationConfidence * 100)}%
+                  </span>
+                )}
                 {analyzingAi && (
                   <span className="text-xs text-purple-600 font-semibold flex items-center gap-1 animate-pulse">
                     <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                    Gemini व्यस्त हो तो कुछ सेकंड में Groq backup आज़माया जाएगा...
+                    विवरण के आधार पर स्थानीय नियम समस्या का वर्गीकरण कर रहे हैं...
                   </span>
                 )}
-                {!analyzingAi && aiProvider === 'groq' && (
-                  <span className="text-xs text-emerald-700 font-semibold">Backup AI: Groq</span>
+                {!analyzingAi && diagnosisSource === 'local' && (
+                  <span className="text-xs text-emerald-700 font-semibold">स्थानीय नियम-आधारित सुझाव</span>
                 )}
               </div>
 
@@ -550,7 +904,7 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
                     required
                     value={title}
                     onChange={(e) => setTitle(e.target.value)}
-                    placeholder="AI फोटो देखकर शीर्षक भरेगा या स्वयं लिखें"
+                    placeholder="विवरण के आधार पर सुझाव मिलेगा; चाहें तो स्वयं लिखें"
                     className="w-full px-3.5 py-2.5 text-sm rounded-xl border border-slate-300 focus:ring-2 focus:ring-blue-500 focus:outline-none font-medium"
                   />
                 </div>
@@ -563,7 +917,7 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
                     </label>
                     <select
                       value={category}
-                      onChange={(e) => setCategory(e.target.value as DepartmentType)}
+                      onChange={(e) => handleManualCategoryCorrection(e.target.value as DepartmentType)}
                       className="w-full px-3 py-2 text-sm rounded-xl border border-slate-300 focus:ring-2 focus:ring-blue-500 focus:outline-none font-semibold bg-white"
                     >
                       <option value="sadak">सड़क एवं PWD (Roads & Potholes)</option>
@@ -571,6 +925,21 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
                       <option value="bijli">विद्युत एवं स्ट्रीटलाइट (Electricity)</option>
                       <option value="jal">जल संस्थान एवं नाला (Water & Drainage)</option>
                     </select>
+                    {departmentName && (
+                      <p className="mt-1 text-[11px] text-slate-500">{departmentName}</p>
+                    )}
+                    {requiresManualCategory && (
+                      <div className="mt-2 p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-[11px] text-amber-900">
+                        <p>मॉडल भरोसेमंद परिणाम नहीं दे पाया। कृपया विभाग चुनें या पुष्टि करें।</p>
+                        <button
+                          type="button"
+                          onClick={() => handleManualCategoryCorrection(category)}
+                          className="mt-2 px-2.5 py-1.5 bg-amber-700 hover:bg-amber-800 text-white rounded-md font-bold"
+                        >
+                          मौजूदा विभाग की मैन्युअल पुष्टि करें
+                        </button>
+                      </div>
+                    )}
                   </div>
 
                   <div>
@@ -591,29 +960,78 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
                         </span>
                       )}
                     </div>
+                    <label className="mt-2 block text-[11px] font-semibold text-slate-600">
+                      गंभीरता सुधारें (Manual correction)
+                      <select
+                        value={aiDiagnosed?.severity || 'madhyam'}
+                        onChange={(event) =>
+                          handleManualSeverityCorrection(event.target.value as PriorityLevel)
+                        }
+                        disabled={!aiDiagnosed}
+                        className="mt-1 w-full px-3 py-2 text-xs rounded-xl border border-slate-300 bg-white disabled:bg-slate-100"
+                      >
+                        <option value="kam">कम (Low)</option>
+                        <option value="madhyam">मध्यम (Medium)</option>
+                        <option value="gambhir">उच्च (High)</option>
+                        <option value="turant">गंभीर (Critical)</option>
+                      </select>
+                    </label>
                   </div>
                 </div>
 
-                {/* AI Reason explanation */}
+                {/* Local rule explanation */}
                 {aiDiagnosed?.severityReason && (
                   <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-700 space-y-1">
                     <span className="font-bold text-slate-900 flex items-center gap-1">
-                      <Info className="w-3.5 h-3.5 text-blue-600" /> AI द्वारा निर्धारित कारण (Reason):
+                      <Info className="w-3.5 h-3.5 text-blue-600" /> सुझाव का कारण:
                     </span>
                     <p className="text-slate-600">{aiDiagnosed.severityReason}</p>
                   </div>
                 )}
 
-                {/* AI Time Estimate Card with CLEAR MANDATORY LABEL */}
+                {priorityBreakdown && (
+                  <div className="p-3 bg-blue-50 border border-blue-200 rounded-xl text-xs text-blue-950">
+                    <strong>प्राथमिकता कारक:</strong>
+                    <div className="mt-1 grid grid-cols-2 gap-1">
+                      <span>गंभीरता: +{priorityBreakdown.severityPoints}</span>
+                      <span>मौसम जोखिम: +{priorityBreakdown.weatherPoints}</span>
+                      <span>समान शिकायतें: +{priorityBreakdown.duplicatePoints}</span>
+                      <span>लंबित अवधि: +{priorityBreakdown.pendingDaysPoints}</span>
+                      <span>सार्वजनिक सुरक्षा: +{priorityBreakdown.publicSafetyPoints}</span>
+                    </div>
+                    <p className="mt-1 text-[11px]">{priorityBreakdown.reason}</p>
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    हिंदी में शिकायत का विवरण
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={complaintDescription}
+                    onChange={(event) => setComplaintDescription(event.target.value)}
+                    placeholder="शिकायत का विवरण स्थानीय नियमों से तैयार होगा..."
+                    className="w-full p-3 text-xs rounded-xl border border-slate-300 focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                  />
+                </div>
+
+                {suggestedAction && (
+                  <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-900">
+                    <strong>सुझाई गई विभागीय कार्रवाई:</strong> {suggestedAction}
+                  </div>
+                )}
+
+                {/* Local estimate with a clear non-binding label */}
                 <div className="p-3.5 bg-sky-50/70 border border-sky-200 rounded-xl flex items-center justify-between">
                   <div className="flex items-center gap-2.5">
                     <Clock className="w-5 h-5 text-sky-700 shrink-0" />
                     <div>
                       <div className="text-xs font-bold text-sky-950">
-                        {aiDiagnosed?.aiEtaText || 'AI का अंदाज़ा: 2 दिन'}
+                        {aiDiagnosed?.aiEtaText || 'स्थानीय नियमों का अनुमान: 2 दिन'}
                       </div>
                       <div className="text-[11px] font-semibold text-amber-700">
-                        ⚠️ AI का अंदाज़ा, पक्का वादा नहीं
+                        ⚠️ यह केवल अनुमान है, विभागीय समय-सीमा नहीं
                       </div>
                     </div>
                   </div>
@@ -657,14 +1075,14 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
                       हिंदी में तैयार शिकायत पत्र (Hindi Draft)
                     </label>
                     <span className="text-[10px] text-purple-600 font-semibold">
-                      AI द्वारा स्वतः निर्मित (संपादनीय)
+                      स्थानीय नियमों से तैयार प्रारूप (संपादनीय)
                     </span>
                   </div>
                   <textarea
                     rows={4}
                     value={hindiDraft}
                     onChange={(e) => setHindiDraft(e.target.value)}
-                    placeholder="AI फोटो विश्लेषण के पश्चात औपचारिक शिकायत पत्र तैयार करेगा..."
+                    placeholder="समस्या के विवरण के आधार पर स्थानीय नियम प्रारूप तैयार करेंगे..."
                     className="w-full p-3 text-xs rounded-xl border border-slate-300 focus:ring-2 focus:ring-blue-500 focus:outline-none font-sans text-slate-800 leading-relaxed"
                   />
                 </div>
@@ -672,7 +1090,7 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
                 {/* Submit button */}
                 <button
                   type="submit"
-                  disabled={submitting || !photoBase64}
+                  disabled={submitting || !photoBase64 || requiresManualCategory}
                   className="w-full py-3 px-4 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 disabled:opacity-50 text-white font-bold rounded-xl text-sm shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer"
                 >
                   {submitting ? (
@@ -793,10 +1211,10 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
                             <div className="space-y-0.5">
                               <div className="flex items-center gap-1.5 font-bold text-sky-900">
                                 <Clock className="w-4 h-4 text-sky-600" />
-                                <span>{c.aiAnalysis?.aiEtaText || 'AI का अंदाज़ा: 2 दिन'}</span>
+                                <span>{c.aiAnalysis?.aiEtaText || 'स्थानीय नियमों का अनुमान: 2 दिन'}</span>
                               </div>
                               <div className="text-[10px] font-bold text-amber-700">
-                                ⚠️ AI का अंदाज़ा, पक्का वादा नहीं
+                                ⚠️ यह केवल अनुमान है, विभागीय समय-सीमा नहीं
                               </div>
                             </div>
                           )}

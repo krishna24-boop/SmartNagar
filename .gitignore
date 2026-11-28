@@ -6,3 +6,11 @@ coverage/
 *.log
 .env*
 !.env.example
+__pycache__/
+ml/artifacts/*.joblib
+ml/dataset/
+ml/models/*.keras
+ml/models/class_names.json
+/data/*.sqlite
+/data/*.sqlite-*
+*.sqlite.*.tmp

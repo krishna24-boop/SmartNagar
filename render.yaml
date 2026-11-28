@@ -3,7 +3,7 @@ services:
     name: smartnagar
     runtime: node
     plan: free
-    buildCommand: npm install --include=dev --legacy-peer-deps && npm run build
+    buildCommand: npm install --include=dev && npm run build
     startCommand: npm start
     healthCheckPath: /
     envVars:
@@ -11,12 +11,8 @@ services:
         value: 24.21.0
       - key: NODE_ENV
         value: production
-      - key: MONGO_URI
-        sync: false
-      - key: GEMINI_API_KEY
-        sync: false
-      - key: GROQ_API_KEY
-        sync: false
+      - key: SQLITE_DB_PATH
+        value: data/nagarvani.sqlite
       - key: DEMO_CITIZEN_PASSWORD
         sync: false
       - key: DEMO_ROADS_PASSWORD

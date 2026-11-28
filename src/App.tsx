@@ -95,6 +95,7 @@ export default function App() {
               <NagrikView
                 currentUser={currentUser}
                 diagnosisToken={diagnosisToken || ''}
+                onDiagnosisTokenChange={setDiagnosisToken}
                 language={language}
                 complaints={complaints}
                 loadingComplaints={loadingComplaints}
@@ -149,7 +150,7 @@ export default function App() {
               <span>{language === 'hi' ? 'नागरिक पहचान निजता (Server-Level Privacy)' : 'Citizen identity privacy (server-level)'}</span>
             </button>
             <span>•</span>
-            <span className="text-slate-400">{language === 'hi' ? 'Open-Meteo मौसम चालित प्राथमिकता' : 'Open-Meteo weather-based prioritization'}</span>
+            <span className="text-slate-400">{language === 'hi' ? 'मैन्युअल / सिम्युलेटेड मौसम जोखिम' : 'Manually selected / simulated weather risk'}</span>
           </div>
         </div>
       </footer>
