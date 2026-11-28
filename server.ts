@@ -1405,10 +1405,6 @@ async function setupServer() {
     });
   }
 
-  if (process.env.NODE_ENV === 'production') {
-    startLocalImageClassifierWorker();
-  }
-
   app.listen(PORT, () => {
     console.log(`SmartNagar Civic Portal server is running on http://localhost:${PORT}`);
   });

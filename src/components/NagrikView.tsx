@@ -43,6 +43,22 @@ import {
 const IMAGE_FETCH_TIMEOUT_MS = 15_000;
 const AI_DIAGNOSIS_TIMEOUT_MS = 95_000;
 
+async function readApiResponse(response: Response) {
+  const body = await response.text();
+  if (!body.trim()) {
+    throw new Error(
+      `सर्वर से खाली जवाब मिला (HTTP ${response.status})। कृपया कुछ देर बाद फिर कोशिश करें।`
+    );
+  }
+  try {
+    return JSON.parse(body);
+  } catch {
+    throw new Error(
+      `सर्वर से मान्य जवाब नहीं मिला (HTTP ${response.status})। कृपया कुछ देर बाद फिर कोशिश करें।`
+    );
+  }
+}
+
 interface SpeechRecognitionResultLike extends ArrayLike<{ transcript: string }> {
   isFinal: boolean;
 }
@@ -325,7 +341,7 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
           method: 'POST',
           headers: { Authorization: `Bearer ${currentUser.id}` },
         });
-        const sessionData = await sessionRes.json();
+        const sessionData = await readApiResponse(sessionRes);
         if (!sessionRes.ok || typeof sessionData.diagnosisToken !== 'string') {
           throw new Error(sessionData.error || 'लॉगिन सत्र समाप्त हो गया है। कृपया दोबारा लॉगिन करें।');
         }
@@ -334,7 +350,7 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
         res = await requestDiagnosis(sessionData.diagnosisToken);
       }
 
-      const data = await res.json();
+      const data = await readApiResponse(res);
       if (!res.ok) {
         throw new Error(data.error || 'समस्या विश्लेषण नहीं हो पाया। कृपया दोबारा प्रयास करें।');
       }
@@ -521,7 +537,7 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
         }),
       });
 
-      const data = await res.json();
+      const data = await readApiResponse(res);
       if (!res.ok) throw new Error(data.error || 'शिकायत दर्ज नहीं हो सकी');
 
       setSubmitSuccess(data.message || 'शिकायत सफलतापूर्वक दर्ज हो गई!');

@@ -51,7 +51,7 @@ The script resizes images to 224×224, applies on-the-fly augmentation to traini
 
 ## Local prediction
 
-The Express endpoint starts `ml/predict.py` as a persistent local worker and sends each uploaded image as a JSON-lines request. The worker loads TensorFlow and the model once, then reuses them for subsequent predictions. Configure `PYTHON_EXECUTABLE` in `.env.local` if `python` is not on the Node process PATH. Inference uses only the saved local model and OpenCV; no cloud inference is called.
+The Express endpoint starts `ml/predict.py` as a persistent local worker on the first image request and sends each uploaded image as a JSON-lines request. The worker loads TensorFlow and the model once, then reuses them for subsequent predictions. Configure `PYTHON_EXECUTABLE` in `.env.local` if `python` is not on the Node process PATH. Inference uses only the saved local model and OpenCV; no cloud inference is called.
 
 For a manual prediction:
 

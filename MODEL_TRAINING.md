@@ -73,7 +73,7 @@ Training from scratch requires a sufficiently large, representative dataset. Val
 python ml/predict.py --image .\path\to\your-image.jpg
 ```
 
-The Express server starts this script as a persistent local worker and sends each uploaded image as a JSON-lines request. The worker loads TensorFlow and the model once, then reuses them for subsequent predictions. `PYTHON_EXECUTABLE` may be set in `.env.local` if Python is not on the Node process PATH. Inference uses only the local saved model and OpenCV; no cloud inference is called.
+The Express server starts this script as a persistent local worker on the first image request and sends each uploaded image as a JSON-lines request. The worker loads TensorFlow and the model once, then reuses them for subsequent predictions. `PYTHON_EXECUTABLE` may be set in `.env.local` if Python is not on the Node process PATH. Inference uses only the local saved model and OpenCV; no cloud inference is called.
 
 Responses include `status`, `category`, `candidateCategory`, `confidence`, `threshold`, `modelAvailable`, and `reasonCode`. The 0.65 threshold is a softmax score threshold, not a calibrated probability. A missing model/dependency, malformed image, or below-threshold result does not confirm a category.
 
