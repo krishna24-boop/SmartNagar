@@ -46,6 +46,7 @@ const translations: Record<string, string> = {
   'समस्या का विवरण (स्थानीय नियम-आधारित सुझाव के लिए)': 'Issue details (for the local rules-based suggestion)',
   'बोलकर लिखें': 'Speak to fill',
   'बंद करें': 'Stop dictation',
+  'तकनीकी कारण:': 'Technical reason:',
   'आवाज़ से लिखें': 'Use voice input',
   'आवाज़ से लिखना बंद करें': 'Stop voice input',
   'इस ब्राउज़र में आवाज़ से लिखने की सुविधा उपलब्ध नहीं है।': 'Voice input is not available in this browser.',

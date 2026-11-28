@@ -714,6 +714,11 @@ export const NagrikView: React.FC<NagrikViewProps> = ({
                   {imagePrediction?.status === 'unavailable' && (
                     <p>
                       स्थानीय इमेज मॉडल उपलब्ध नहीं है।
+                      {imagePrediction.reasonCode && (
+                        <span className="block mt-1 text-[10px] opacity-80">
+                          तकनीकी कारण: {imagePrediction.reasonCode}
+                        </span>
+                      )}
                       {manualCategoryConfirmed
                         ? ' विभाग मैन्युअली चुना गया; कृपया जाँचें।'
                         : ' कृपया नीचे विभाग स्वयं चुनें।'}

@@ -919,6 +919,9 @@ app.post('/api/ai/diagnose', async (req: Request, res: Response) => {
         : '';
     const textClassification = classifyComplaint(notes);
     const imagePrediction = await runLocalImagePrediction(imageBase64);
+    if (imagePrediction.status === 'unavailable') {
+      console.warn('Local image classifier unavailable:', imagePrediction.reasonCode || 'unknown');
+    }
     const detectedCategory =
       imagePrediction.status === 'predicted' && imagePrediction.category
         ? imageCategoryToComplaintCategory[imagePrediction.category]
