@@ -69,6 +69,7 @@ def predict_image(image_bytes: bytes, model_path: Path) -> dict[str, Any]:
         print(f"Image-classifier dependency unavailable: {error}", file=sys.stderr)
         return result("unavailable", reason_code="dependencies_missing")
 
+    cv2.setNumThreads(1)
     class_names_path = model_path.with_name("class_names.json")
     if not class_names_path.is_file():
         return result("unavailable", reason_code="class_names_not_found")

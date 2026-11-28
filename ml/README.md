@@ -1,6 +1,6 @@
 # Local civic image classifier
 
-This module trains and runs a four-class MobileNetV2 image classifier locally. The repository does **not** include civic photographs, pretrained civic weights, or a trained model. The API reports that image prediction is unavailable until you supply a dataset and train the model; it does not generate placeholder or random predictions.
+This module trains and runs a four-class MobileNetV2 image classifier. The repository includes trained weights at `ml/models/civic_mobilenetv2.keras` and the matching `class_names.json`; source photographs remain local and are not committed. The model is experimental and should not be treated as reliable for real-world complaints without further validation.
 
 ## Dataset layout
 
@@ -30,7 +30,7 @@ The dataset is not included in Git. This workspace currently has 1,040 flood ima
 
 There are also 100 fault-labeled images from Mavromatis et al.'s [public streetlight monitoring dataset](https://zenodo.org/records/6046759), licensed CC BY 4.0. They show fixed, upward-facing cameras in Bristol and label lamp ON/OFF faults; they are not citizen complaint photos or examples of general pole/wiring damage. They are split by lamp node (80 train, 20 validation) only to allow an experimental training run. Just 56 have source confidence of at least 0.9, all nighttime images from four nodes, so this is not a representative streetlight class and validation results must not be treated as field accuracy.
 
-Per-image source paths, SHA-256 hashes, and license notes are in the local, Git-ignored `ml/dataset/source_manifest.csv`. Keep that manifest with the dataset and honor each source's license if redistributing images or derived materials. Since this data is not committed, a fresh clone will still need a dataset before training.
+Per-image source paths, SHA-256 hashes, and license notes are in the local, Git-ignored `ml/dataset/source_manifest.csv`. Keep that manifest with the dataset and honor each source's license if redistributing images or derived materials. Since the dataset is not committed, a fresh clone needs its own dataset before retraining.
 
 ## Install and train
 
@@ -47,7 +47,7 @@ Training defaults to ImageNet-pretrained MobileNetV2 weights. Keras may download
 python ml/train.py --weights none
 ```
 
-The script resizes images to 224×224, applies on-the-fly augmentation to training data, freezes the MobileNetV2 backbone, trains a four-class head, evaluates on `val`, and saves `ml/models/civic_mobilenetv2.keras` plus its class order. The model and dataset paths are ignored by Git. Evaluation is only as representative as your supplied dataset; do not treat validation metrics as a guarantee of real-world accuracy.
+The script resizes images to 224×224, applies on-the-fly augmentation to training data, freezes the MobileNetV2 backbone, trains a four-class head, evaluates on `val`, and saves `ml/models/civic_mobilenetv2.keras` plus its class order. The dataset path is ignored by Git; the trained model and label-order artifact are included so deployments can run inference without training. Evaluation is only as representative as the supplied dataset; do not treat validation metrics as a guarantee of real-world accuracy.
 
 ## Local prediction
 
@@ -63,4 +63,4 @@ The JSON response includes `status`, `category`, `candidateCategory`, `confidenc
 
 ## Windows notes
 
-The requirements install TensorFlow's native Windows CPU package. Native Windows TensorFlow does not support GPU execution after TensorFlow 2.10; CPU training and inference are supported. For supported NVIDIA GPU training, use TensorFlow inside WSL2. A TensorFlow/OpenCV installation and a trained model are not present in the repository by default.
+The requirements install TensorFlow for CPU inference and training. For supported NVIDIA GPU training, use TensorFlow inside WSL2. Render installs TensorFlow and OpenCV during the build and runs the bundled model locally.

@@ -2,7 +2,7 @@
 
 ## Current model status
 
-No civic image dataset or trained four-class image model is bundled. The repository does not contain actual training/validation photos for pothole, garbage, drainage, and streetlight/electrical issues. Consequently, image prediction correctly returns an unavailable status and the citizen must confirm a category manually. No real-world image accuracy is claimed.
+The repository includes trained four-class MobileNetV2 weights at `ml/models/civic_mobilenetv2.keras` and their label order at `ml/models/class_names.json`. Training photos are not included. The model is experimental; its predictions are not a claim of real-world accuracy, and citizens should review suggestions and manually confirm uncertain categories.
 
 The Python text-model experiment uses a small illustrative CSV dataset and TF-IDF plus Logistic Regression. It is not trained on real civic data and is not the backend's runtime classifier; `/api/ai/diagnose` currently uses the TypeScript rule-based classifier.
 
@@ -16,7 +16,7 @@ python -m pip install -r ml/requirements.txt
 python -m pip install -r ml/image-requirements.txt
 ```
 
-The first requirements file supports the illustrative text pipeline; the second installs TensorFlow and headless OpenCV for image training/inference. These are local open-source dependencies, not paid inference APIs.
+The first requirements file supports the illustrative text pipeline; the second installs TensorFlow and headless OpenCV for image training/inference. These are local open-source dependencies, not paid inference APIs. The Render Blueprint installs the image requirements during deployment.
 
 ## Illustrative text pipeline
 
@@ -83,6 +83,6 @@ Responses include `status`, `category`, `candidateCategory`, `confidence`, `thre
 python -m unittest discover -s ml -p "test_predict.py"
 ```
 
-The current tests cover invalid image data and the missing-model fallback. They do not measure category accuracy because no real labeled image set or trained image model is present.
+The current tests cover invalid image data and the missing-model fallback. They do not measure category accuracy. The committed model has not been validated against a representative set of real citizen complaint photos, so review predictions and manually confirm uncertain categories.
 
-On Windows, the configured TensorFlow package supports CPU use; for supported NVIDIA GPU training, use TensorFlow under WSL2. Training and validation have not been performed on civic photos in this repository.
+On Windows, the configured TensorFlow package supports CPU use; for supported NVIDIA GPU training, use TensorFlow under WSL2. The model runs on CPU on Render; inference performance depends on the selected Render plan.

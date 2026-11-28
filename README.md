@@ -9,19 +9,23 @@ SmartNagar is a Hindi/English civic-complaint portal for citizens and municipal 
 - Complaint registration, authentication, department status updates, analytics, diagnosis, and priority scoring are implemented in `server.ts`.
 - SQLite persists users, departments, complaints, locations, complaint history, and resolution updates in `data/nagarvani.sqlite`. `sql.js` runs SQLite through WebAssembly, so a native C++ build toolchain is not required.
 - Priority scoring uses rule-based severity, manually selected or explicitly simulated weather risk, similar unresolved complaints, pending duration, and public-safety signals. The app does not fetch live weather.
-- Image uploads are validated and checked for blur in the browser. The diagnosis uses the citizen's description and keyword rules, and runs the local MobileNetV2 image classifier when a trained model is installed. If the model or dependencies are missing, or confidence is low, citizens are prompted to choose the department manually.
+- Image uploads are validated and checked for blur in the browser. The diagnosis uses the citizen's description and keyword rules, and runs the bundled MobileNetV2 model locally. If model dependencies are unavailable or confidence is low, citizens are prompted to choose the department manually.
 
 Demo accounts and complaints are seeded in `server.ts`. Authentication is demo-only: passwords are stored as plain text, bearer tokens are user IDs, and admin user APIs return password values. Do not use this build with real users or citizen data until password hashing, signed expiring sessions, and password-free admin APIs are implemented.
 
 ## Run locally
 
-Requirements: Node.js 24 and npm.
+Requirements: Node.js 24 and npm. For image classification locally, also install Python and the image requirements:
 
 ```powershell
 npm install
 if (-not (Test-Path .env.local)) { Copy-Item .env.example .env.local }
 # Set the DEMO_*_PASSWORD values in .env.local.
 npm run dev
+```
+
+```powershell
+python -m pip install -r ml/image-requirements.txt
 ```
 
 The app is served at `http://localhost:3000`. SQLite is stored at `data/nagarvani.sqlite` by default; override this with `SQLITE_DB_PATH`. Keep `.env.local` private and never commit real passwords. The server loads `.env.local` and `.env`.
@@ -63,7 +67,7 @@ python -m pip install -r ml/requirements.txt
 python ml/train_classifier.py
 ```
 
-For image classification, the API calls `ml/predict.py` as a local Python process. It uses OpenCV and a locally saved MobileNetV2 model only; no cloud inference is used. **No civic image dataset or trained image model is included**, so image predictions remain unavailable until you supply permitted training/validation photos and train the model. Follow [ml/README.md](./ml/README.md) for the folder structure and setup:
+For image classification, the API calls `ml/predict.py` as a local Python process. The trained MobileNetV2 weights and four-class label order are included under `ml/models/`; the training photos are not. It uses TensorFlow and OpenCV locally; no cloud inference is used. The model is experimental and may not generalize to real citizen photos. Follow [ml/README.md](./ml/README.md) for model details and retraining instructions:
 
 ```powershell
 python -m pip install -r ml/image-requirements.txt
@@ -74,7 +78,7 @@ Training saves `ml/models/civic_mobilenetv2.keras` and its class order. The API 
 
 ## Deploy to Render
 
-The repository includes a `render.yaml` Blueprint for the `smartnagar` web service. Configure the `DEMO_*_PASSWORD` values as private environment settings. Render's ordinary service filesystem may be ephemeral; configure a persistent disk and point `SQLITE_DB_PATH` to its mount path if database files must survive redeployments. Run a single application instance against a local SQLite file. Existing data in a separately configured MongoDB database is not automatically migrated or deleted.
+The repository includes a `render.yaml` Blueprint for the `smartnagar` web service. Its build installs the Python image-inference dependencies and configures the bundled model for CPU inference. Configure the `DEMO_*_PASSWORD` values as private environment settings. Render's ordinary service filesystem may be ephemeral; configure a persistent disk and point `SQLITE_DB_PATH` to its mount path if database files must survive redeployments. Run a single application instance against a local SQLite file. Existing data in a separately configured MongoDB database is not automatically migrated or deleted.
 
 See [TECHNICAL_ARCHITECTURE.md](./TECHNICAL_ARCHITECTURE.md), [MODEL_TRAINING.md](./MODEL_TRAINING.md), and [TESTING_REPORT.md](./TESTING_REPORT.md) for implementation details, model setup, validation results, and remaining limitations.
 
